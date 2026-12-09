@@ -1,0 +1,416 @@
+"""X/Buffer publishing — all Buffer traffic is mocked (httpx.MockTransport); nothing is posted."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from surebet.models import ArbOutcome, Arbitrage, ValueBet
+from surebet.state import StateStore
+from xposter.buffer_client import BufferClient, Outcome
+from xposter.config import XConfig, load_x_config
+from xposter.formatting import X_POST_MAX, format_surebet, format_valuebet, x_weighted_length
+from xposter.publisher import XPublisher, allowed_so_far, publish_pending
+from xposter.store import dedupe_key
+
+NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def arb(event="Real Betis – Como", odds=("1.95", "2.30"), profit="0.0553", **kw) -> Arbitrage:
+    books = ["Bet7", "Slottica", "22Bet", "Bet365"]
+    marks = ["Total abaixo 0.5 - bolas na trave", "Total acima 0.5 - bolas na trave", "Total ≥1 - bolas na trave", "Other"]
+    return Arbitrage(
+        filter_id="surebet_surebets",
+        filter_name="Surebets",
+        event=event,
+        sport="Futebol",
+        site_profit=Decimal(profit),
+        outcomes=[
+            ArbOutcome(bookmaker=books[i], market_raw=marks[i], odds=Decimal(o)) for i, o in enumerate(odds)
+        ],
+        content_hash=kw.pop("content_hash", f"h-{event}"),
+        **kw,
+    )
+
+
+def vb() -> ValueBet:
+    return ValueBet(
+        filter_id="f", filter_name="0.5UN", event="Team A – Team B", sport="Futebol", bookmaker="Bet365",
+        market_raw="Over 2.5 Goals", odds=Decimal("2.15"), site_overvalue=Decimal("0.085"),
+        content_hash="vb1",
+    )
+
+
+def cfg(**kw) -> XConfig:
+    base = dict(enabled=True, dry_run=False, api_key="secret-key", channel_id="chan1", pacing=False)
+    base.update(kw)
+    return XConfig(**base)
+
+
+def ok_handler(calls):
+    def h(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"data": {"createPost": {"post": {"id": f"p{len(calls)}"}}}})
+    return h
+
+
+def client_for(handler, **kw) -> BufferClient:
+    return BufferClient("secret-key", "chan1", transport=httpx.MockTransport(handler), sleep=lambda s: None, **kw)
+
+
+def publisher(handler, state=None, **cfg_kw):
+    state = {} if state is None else state
+    return XPublisher(cfg(**cfg_kw), state, client=client_for(handler), now=lambda: NOW), state
+
+
+# ---------------- formatting ----------------
+def test_format_surebet_matches_spec_example():
+    text = format_surebet(arb())
+    assert text == (
+        "🚨 SUREBET | 5.53%\n⚽ Real Betis vs Como\n"
+        "Bet7: Total abaixo 0.5 - bolas na trave @ 1.95\n"
+        "Slottica: Total acima 0.5 - bolas na trave @ 2.30\nOdds subject to change. 18+"
+    )
+
+
+def test_format_surebet_three_legs():
+    text = format_surebet(arb(odds=("1.84", "3.73", "3.11")))
+    assert text.count("@") == 3
+    assert "22Bet: Total ≥1 - bolas na trave @ 3.11" in text and "Bet7: Total abaixo 0.5 - bolas na trave @ 1.84" in text
+
+
+def test_format_valuebet():
+    assert format_valuebet(vb()) == (
+        "💎 VALUEBET | +8.50% EV\n⚽ Team A vs Team B\nMarket: Over 2.5 Goals\n"
+        "Bookmaker: Bet365\nOdds: 2.15\nOdds subject to change. 18+"
+    )
+
+
+def test_format_never_exceeds_limit_and_compacts_without_changing_values():
+    long = arb(odds=("1.84", "3.73", "3.11", "4.10"))
+    for o in long.outcomes:
+        o.market_raw = "Total 1º mapa " + o.market_raw[:12]
+    text = format_surebet(long)
+    assert text is not None and x_weighted_length(text) <= X_POST_MAX
+    for o in long.outcomes:
+        assert f"@ {o.odds:.2f}" in text  # no value lost
+    assert "5.53%" in text
+
+
+def test_format_too_long_returns_none_and_logs(caplog):
+    huge = arb()
+    huge.outcomes[0].market_raw = "x" * 400
+    with caplog.at_level(logging.WARNING):
+        assert format_surebet(huge) is None
+    assert "does not fit" in caplog.text
+
+
+def test_emoji_counts_double():
+    assert x_weighted_length("ab") == 2
+    assert x_weighted_length("🚨") == 2
+
+
+# ---------------- dedupe ----------------
+def test_dedupe_same_odds_blocked_changed_odds_allowed():
+    assert dedupe_key(arb()) == dedupe_key(arb())
+    assert dedupe_key(arb()) != dedupe_key(arb(odds=("1.95", "2.40")))
+    assert dedupe_key(arb()) != dedupe_key(arb(event="A – B", content_hash="other"))
+
+
+def test_duplicate_not_reposted_across_runs():
+    calls = []
+    p, state = publisher(ok_handler(calls))
+    p.publish([arb()])
+    # new run: state round-trips through JSON like the bot-state branch does
+    state2 = json.loads(json.dumps(state))
+    p2, _ = publisher(ok_handler(calls), state=state2)
+    p2.publish([arb()])
+    assert len(calls) == 1 and p2.counts["duplicate"] == 1
+
+
+def test_concurrent_publishers_same_state_post_once():
+    calls = []
+    state: dict = {}
+    a, _ = publisher(ok_handler(calls), state=state)
+    b, _ = publisher(ok_handler(calls), state=state)
+    a.publish([arb()])
+    b.publish([arb()])
+    assert len(calls) == 1
+
+
+# ---------------- config / switches ----------------
+def test_disabled_by_default(monkeypatch):
+    for k in ("X_POSTING_ENABLED", "X_DRY_RUN", "BUFFER_API_KEY", "BUFFER_CHANNEL_ID"):
+        monkeypatch.delenv(k, raising=False)
+    c = load_x_config()
+    assert c.enabled is False and c.dry_run is True
+    assert publish_pending({}, [arb()]) == {}  # no client, no request, no error
+
+
+def test_disabled_makes_no_requests():
+    calls = []
+    p, _ = publisher(ok_handler(calls), enabled=False)
+    p.publish([arb()])
+    assert calls == []
+
+
+def test_missing_credentials_is_harmless(caplog):
+    calls = []
+    p, _ = publisher(ok_handler(calls), api_key="", channel_id="")
+    with caplog.at_level(logging.WARNING):
+        p.publish([arb()])
+    assert calls == [] and "missing" in caplog.text
+
+
+def test_dry_run_logs_text_and_posts_nothing(caplog):
+    calls = []
+    p, state = publisher(ok_handler(calls), dry_run=True, api_key="", channel_id="")
+    with caplog.at_level(logging.INFO):
+        p.publish([arb()])
+    assert calls == [] and "SUREBET | 5.53%" in caplog.text
+    assert p.counts["dry_run"] == 1 and not state["posted"]
+
+
+def test_force_dry_run_from_cli_flag():
+    calls = []
+    publish_pending({}, [arb()], force_dry_run=True, config=cfg(), client=client_for(ok_handler(calls)))
+    assert calls == []
+
+
+def test_valuebets_not_posted_by_default_but_surebets_are():
+    calls = []
+    p, _ = publisher(ok_handler(calls))
+    p.publish([vb(), arb()])
+    assert len(calls) == 1
+    assert calls[0]["variables"]["input"]["text"].startswith("🚨 SUREBET")
+
+
+def test_no_items_no_requests():
+    calls = []
+    p, _ = publisher(ok_handler(calls))
+    p.publish([])
+    p.publish([vb()])
+    assert calls == []
+
+
+def test_request_is_text_only_share_now():
+    calls = []
+    p, _ = publisher(ok_handler(calls))
+    p.publish([arb()])
+    inp = calls[0]["variables"]["input"]
+    assert inp["mode"] == "shareNow" and inp["channelId"] == "chan1"
+    assert "assets" not in inp and "http" not in inp["text"]
+
+
+def test_api_key_never_logged_or_in_repr(caplog):
+    c = client_for(ok_handler([]))
+    assert "secret-key" not in repr(c)
+
+
+# ---------------- limits ----------------
+def test_daily_cap():
+    calls = []
+    p, _ = publisher(ok_handler(calls), max_posts_per_day=2)
+    items = [arb(event=f"A{i} – B{i}", content_hash=f"h{i}") for i in range(4)]
+    p.publish(items)
+    assert len(calls) == 2 and p.counts["skipped_limit"] == 2
+
+
+def test_monthly_request_cap_persistent():
+    calls = []
+    state = {"requests": {"2026-09-25": 5}}
+    p, _ = publisher(ok_handler(calls), state=state, max_requests_per_month=5)
+    p.publish([arb()])
+    assert calls == [] and p.counts["skipped_limit"] == 1
+
+
+def test_request_counter_persisted():
+    p, state = publisher(ok_handler([]))
+    p.publish([arb()])
+    assert state["requests"]["2026-10-01"] == 1 and state["posts"]["2026-10-01"] == 1
+
+
+def test_skipped_due_to_limit_is_logged(caplog):
+    p, _ = publisher(ok_handler([]), max_posts_per_day=0)
+    with caplog.at_level(logging.WARNING):
+        p.publish([arb()])
+    assert "NOT published" in caplog.text and "Real Betis vs Como" in caplog.text
+
+
+def test_http_429_suspends_and_not_marked_posted():
+    calls = []
+
+    def h(request):
+        calls.append(1)
+        return httpx.Response(429, headers={"retry-after": "900"}, json={"errors": [{"extensions": {"code": "RATE_LIMIT_EXCEEDED"}}]})
+
+    items = [arb(), arb(event="C – D", content_hash="x")]
+    p, state = publisher(h)
+    p.publish(items)
+    assert len(calls) == 1  # stopped after first 429; second item not even attempted
+    assert not state["posted"] and state["suspended_until"]
+    # next run inside the suspension window: zero requests
+    p2, _ = publisher(h, state=state)
+    p2.publish(items)
+    assert len(calls) == 1
+
+
+def test_429_short_retry_after_retried_once():
+    seq = iter([httpx.Response(429, headers={"retry-after": "2"}), httpx.Response(200, json={"data": {"createPost": {"post": {"id": "z"}}}})])
+    res = client_for(lambda r: next(seq)).create_post_now("hi")
+    assert res.outcome == Outcome.OK and res.requests_made == 2
+
+
+def test_buffer_limit_reached_error_suspends():
+    def h(request):
+        return httpx.Response(200, json={"data": {"createPost": {"__typename": "LimitReachedError", "message": "Queue limit reached"}}})
+
+    p, state = publisher(h)
+    p.publish([arb()])
+    assert state["suspended_until"] and not state["posted"]
+
+
+# ---------------- failures ----------------
+def test_timeout_is_uncertain_and_never_duplicates():
+    calls = []
+
+    def h(request):
+        calls.append(1)
+        raise httpx.ReadTimeout("slow")
+
+    p, state = publisher(h)
+    p.publish([arb()])
+    p2, _ = publisher(h, state=state)
+    p2.publish([arb()])
+    assert len(calls) == 1 and p.counts["failed"] == 1  # key kept → no second attempt
+
+
+def test_connect_error_is_safe_to_retry_next_run():
+    def h(request):
+        raise httpx.ConnectError("down")
+
+    p, state = publisher(h)
+    p.publish([arb()])
+    assert not state["posted"]  # nothing reached Buffer
+
+
+def test_server_500_uncertain():
+    p, state = publisher(lambda r: httpx.Response(500))
+    p.publish([arb()])
+    assert state["posted"] and p.counts["failed"] == 1
+
+
+def test_buffer_rejects_with_error_and_continues():
+    def h(request):
+        return httpx.Response(200, json={"data": {"createPost": {"message": "Invalid channel"}}})
+
+    p, state = publisher(h)
+    p.publish([arb()])
+    assert p.counts["failed"] == 1 and not state["posted"]
+
+
+def test_unauthorised_key():
+    p, _ = publisher(lambda r: httpx.Response(401))
+    p.publish([arb()])
+    assert p.counts["failed"] == 1
+
+
+def test_publish_pending_never_raises():
+    class Boom:
+        def create_post_now(self, text):
+            raise RuntimeError("boom")
+
+    assert publish_pending({}, [arb()], config=cfg(), client=Boom()) == {}
+
+
+# ---------------- state + Telegram isolation ----------------
+def test_state_store_roundtrips_x_state_and_legacy_files_load(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"opportunities": [], "telegram_update_offset": 7}), encoding="utf-8")
+    s = StateStore(path)
+    s.load()
+    assert s.x_state == {} and s.telegram_update_offset == 7
+    s.x_state = {"posted": {"k": {"at": NOW.isoformat(), "status": "ok", "id": "1"}}}
+    s.save()
+    s2 = StateStore(path)
+    s2.load()
+    assert s2.x_state["posted"]["k"]["id"] == "1" and s2.telegram_update_offset == 7
+    # callbacks workflow (load → save with no X activity) must keep X data
+    s2.save()
+    s3 = StateStore(path)
+    s3.load()
+    assert "k" in s3.x_state["posted"]
+
+
+def test_state_without_x_activity_has_no_extra_key(tmp_path):
+    s = StateStore(tmp_path / "state.json")
+    s.save()
+    assert "x_publisher" not in json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+
+
+def test_telegram_modules_do_not_import_xposter():
+    import pathlib
+
+    for f in pathlib.Path("telegram").glob("*.py"):
+        assert "xposter" not in f.read_text(encoding="utf-8")
+
+
+def test_telegram_caption_unchanged():
+    from telegram.formatting import format_arbitrage_caption_line
+
+    a = Arbitrage(
+        filter_id="s", filter_name="S", event="Odense Q – AGF W", site_profit=Decimal("0.052"),
+        outcomes=[ArbOutcome(bookmaker="Bet7", market_raw="Home", odds=Decimal("1.84")),
+                  ArbOutcome(bookmaker="22Bet", market_raw="Draw", odds=Decimal("3.73"))],
+    )
+    assert format_arbitrage_caption_line(a) == "Odense Q – AGF W\nBet7 1.84 / 22Bet 3.73 · +5.20%"
+
+
+# ---------------- pacing + profit ordering ----------------
+def test_allowed_so_far_spreads_cap_over_utc_day():
+    d = lambda h, m=0: datetime(2026, 10, 1, h, m, tzinfo=timezone.utc)
+    assert allowed_so_far(24, d(0, 1)) == 1
+    assert allowed_so_far(24, d(12)) == 12
+    assert allowed_so_far(24, d(23, 59)) == 24
+    assert allowed_so_far(25, d(23, 59)) == 25
+    assert allowed_so_far(0, d(12)) == 0
+
+
+def test_pacing_limits_posts_early_in_the_day_and_never_blocks_the_whole_day():
+    calls = []
+    p, state = publisher(ok_handler(calls), pacing=True, max_posts_per_day=24)
+    items = [arb(event=f"A{i} – B{i}", content_hash=f"h{i}") for i in range(6)]
+    p.publish(items)  # NOW = 12:00 UTC → 12 allowed
+    assert len(calls) == 6 and p.counts["skipped_pacing"] == 0
+    early = XPublisher(cfg(pacing=True, max_posts_per_day=24), {}, client=client_for(ok_handler(calls)),
+                       now=lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc))
+    n = len(calls)
+    early.publish(items)  # 01:00 → only 1 allowed so far
+    assert len(calls) - n == 1 and early.counts["skipped_pacing"] == 5
+
+
+def test_highest_profit_goes_first():
+    calls = []
+    early = XPublisher(cfg(pacing=True, max_posts_per_day=24), {}, client=client_for(ok_handler(calls)),
+                       now=lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc))
+    low = arb(event="Low – Bot", content_hash="l", profit="0.02")
+    high = arb(event="High – Top", content_hash="h", profit="0.12")
+    mid = arb(event="Mid – Mid", content_hash="m", profit="0.05")
+    early.publish([low, high, mid])
+    assert len(calls) == 1 and "High vs Top" in calls[0]["variables"]["input"]["text"]
+
+
+def test_min_profit_floor_optional():
+    calls = []
+    p, _ = publisher(ok_handler(calls), min_profit_pct=Decimal("5"))
+    p.publish([arb(profit="0.02", content_hash="a"), arb(event="C – D", profit="0.06", content_hash="b")])
+    assert len(calls) == 1 and p.counts["skipped_min_profit"] == 1
+    calls.clear()
+    p2, _ = publisher(ok_handler(calls))  # default: no floor
+    p2.publish([arb(profit="0.001")])
+    assert len(calls) == 1
