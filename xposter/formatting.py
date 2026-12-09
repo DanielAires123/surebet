@@ -191,23 +191,56 @@ def format_surebet(arb: Arbitrage, currency: str = "€") -> Optional[str]:
     return _fit(variants, what=f"surebet {event}")
 
 
+def _fair_odds(vb: ValueBet) -> Optional[Decimal]:
+    p = vb.fair_probability
+    if p is None or not (Decimal(0) < p < Decimal(1)):
+        return None
+    return Decimal(1) / p
+
+
 def format_valuebet(vb: ValueBet) -> Optional[str]:
-    if vb.odds is None or not _clean(vb.market_raw) or not _event(vb.event):
+    """Valuebet post (not risk-free). Decoration is dropped step by step to fit X's limit.
+
+        💎 VALUEBET | +8.50% EV
+        ⚽ Team A vs Team B
+
+        Bet365 @ 2.15 → Over 2.5 Goals
+        📈 Fair odds ~1.98
+
+        ⚠️ Not risk-free. Odds move fast. 18+
+    """
+    event = _event(vb.event)
+    market = _clean(vb.market_raw)
+    if vb.odds is None or not market or not event:
         log.warning("X post skipped — valuebet with missing data (%s)", vb.event)
         return None
     ev = _ev(vb)
     emoji, sport_suffix = _sport_prefix(vb.sport)
-    event = _event(vb.event)
-    head = "💎 VALUEBET" + (f" | {format_percent(ev, signed=True)} EV" if ev is not None else "")
-    short_head = "VALUEBET" + (f" | {format_percent(ev, signed=True)} EV" if ev is not None else "")
-    body = [f"Market: {_clean(vb.market_raw)}"]
-    if vb.bookmaker:
-        body.append(f"Bookmaker: {_clean(vb.bookmaker)}")
-    body.append(f"Odds: {_odds(vb.odds)}")
+    fair = _fair_odds(vb)
+    book = _clean(vb.bookmaker) or "?"
+    pct = f" | {format_percent(ev, signed=True)} EV" if ev is not None else ""
+    leg = f"{book} @ {_odds(vb.odds)} → {market}"
+    fair_line = f"Fair odds ~{fair:.2f}" if fair is not None else None
 
+    # (decorated, blank_lines, with_fair_odds, disclaimer)
+    plans = [
+        (True, True, True, "⚠️ Not risk-free. Odds move fast. 18+"),
+        (True, False, True, "⚠️ Not risk-free. Odds move fast. 18+"),
+        (True, False, True, "Not risk-free. 18+"),
+        (True, False, False, "Not risk-free. 18+"),
+        (False, False, False, "Not risk-free. 18+"),
+    ]
     variants = []
-    for disc in _DISCLAIMERS:
-        variants.append("\n".join([head, f"{emoji} {event}{sport_suffix}", *body, disc]))
-    for disc in _DISCLAIMERS:
-        variants.append("\n".join([short_head, f"{event}{sport_suffix}", *body, disc]))
+    for decorated, blanks, with_fair, disc in plans:
+        head = ("💎 " if decorated else "") + "VALUEBET" + pct
+        ev_line = (f"{emoji} " if decorated else "") + event + sport_suffix
+        body = [leg]
+        if with_fair and fair_line:
+            body.append(("📈 " if decorated else "") + fair_line)
+        blocks = [[head, ev_line], body, [disc]]
+        if blanks:
+            text = "\n\n".join("\n".join(b) for b in blocks)
+        else:
+            text = "\n".join(line for b in blocks for line in b)
+        variants.append(text)
     return _fit(variants, what=f"valuebet {event}")

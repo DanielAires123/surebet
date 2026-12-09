@@ -38,9 +38,11 @@ class XConfig:
     channel_id: str = ""  # BUFFER_CHANNEL_ID (GitHub Secret)
     api_url: str = "https://api.buffer.com"
     # Buffer Free: 1,000 requests / 30 days with one channel. Keep a safety margin.
-    max_posts_per_day: int = 25
+    max_posts_per_day: int = 30  # total, all kinds
+    max_surebets_per_day: int = 20
+    max_valuebets_per_day: int = 10
     max_requests_per_month: int = 900
-    post_valuebets: bool = False  # surebets only for now
+    valuebet_filters: tuple[str, ...] = ()  # X_VALUEBET_FILTERS — filter ids/names allowed on X
     pacing: bool = True  # X_PACING — spread the daily cap evenly over the UTC day
     min_profit_pct: Decimal = Decimal("0")  # X_MIN_PROFIT — optional floor, percent points (0 = off)
     http_timeout_seconds: float = 10.0
@@ -68,9 +70,13 @@ def load_x_config() -> XConfig:
         channel_id=os.getenv("BUFFER_CHANNEL_ID", "").strip(),
         api_url=os.getenv("BUFFER_API_URL", "https://api.buffer.com").strip().rstrip("/")
         or "https://api.buffer.com",
-        max_posts_per_day=_int("X_MAX_POSTS_PER_DAY", 25),
+        max_posts_per_day=_int("X_MAX_POSTS_PER_DAY", 30),
+        max_surebets_per_day=_int("X_MAX_SUREBETS_PER_DAY", 20),
+        max_valuebets_per_day=_int("X_MAX_VALUEBETS_PER_DAY", 10),
         max_requests_per_month=_int("X_MAX_API_REQUESTS_PER_MONTH", 900),
-        post_valuebets=_bool("X_POST_VALUEBETS", False),
+        valuebet_filters=tuple(
+            f.strip().casefold() for f in os.getenv("X_VALUEBET_FILTERS", "").split(",") if f.strip()
+        ),
         pacing=_bool("X_PACING", True),
         min_profit_pct=_dec("X_MIN_PROFIT", "0"),
         http_timeout_seconds=_float("X_HTTP_TIMEOUT_SECONDS", 10.0),

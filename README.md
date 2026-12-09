@@ -152,7 +152,7 @@ Ver `docs/superpowers/specs/2026-09-29-surebet-monitor-design.md` e o plano em `
 
 ## Optional: publish Surebets to X via Buffer
 
-Independent of Telegram, **off by default**, surebets only (valuebets are skipped unless `X_POST_VALUEBETS=true`).
+Independent of Telegram, **off by default**, surebets, plus valuebets only from the filters listed in `X_VALUEBET_FILTERS` (empty = none). Separate daily budgets: `X_MAX_SUREBETS_PER_DAY` (20) and `X_MAX_VALUEBETS_PER_DAY` (10), within `X_MAX_POSTS_PER_DAY` (30).
 Code lives in `xposter/`; the monitor only hands it the already-selected bets after all Telegram sends.
 
 | Variable | Where | Default |

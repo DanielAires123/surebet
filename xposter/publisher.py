@@ -68,8 +68,10 @@ class XPublisher:
     def _eligible(self, items: Sequence[Arbitrage | ValueBet]) -> list[Arbitrage | ValueBet]:
         out = []
         for it in items:
-            if isinstance(it, ValueBet) and not self.cfg.post_valuebets:
-                continue  # surebets only (X_POST_VALUEBETS=false)
+            if isinstance(it, ValueBet):
+                allowed = self.cfg.valuebet_filters
+                if not ({it.filter_id.casefold(), it.filter_name.casefold()} & set(allowed)):
+                    continue  # only the filters listed in X_VALUEBET_FILTERS
             out.append(it)
         return out
 
@@ -77,10 +79,14 @@ class XPublisher:
         cfg = self.cfg
         if not cfg.enabled:
             return self.counts
-        # best opportunity first, so the paced budget always goes to the highest profit
-        items = sorted(self._eligible(items), key=_profit, reverse=True)
+        # surebets first, then valuebets; best opportunity first inside each kind so the
+        # paced budget always goes to the highest profit / EV
+        eligible = self._eligible(items)
+        items = sorted((i for i in eligible if isinstance(i, Arbitrage)), key=_profit, reverse=True) + sorted(
+            (i for i in eligible if isinstance(i, ValueBet)), key=_profit, reverse=True
+        )
         if not items:
-            log.info("X publishing: no new surebets this run (no Buffer request made)")
+            log.info("X publishing: no new bets to post this run (no Buffer request made)")
             return self.counts  # no new bets → no Buffer request at all
         log.info(
             "X publishing: %s candidate(s), mode=%s, credentials=%s",
@@ -103,7 +109,10 @@ class XPublisher:
                 self.counts["skipped_format"] += 1
                 continue
 
-            if cfg.min_profit_pct > 0 and _profit(it) * 100 < cfg.min_profit_pct:
+            kind = "surebet" if isinstance(it, Arbitrage) else "valuebet"
+            kind_cap = cfg.max_surebets_per_day if kind == "surebet" else cfg.max_valuebets_per_day
+
+            if kind == "surebet" and cfg.min_profit_pct > 0 and _profit(it) * 100 < cfg.min_profit_pct:
                 self.counts["skipped_min_profit"] += 1
                 continue
 
@@ -123,6 +132,11 @@ class XPublisher:
                     stop_reason = "suspended after a Buffer limit/429"
                 elif self.store.posts_today(now) >= cfg.max_posts_per_day:
                     stop_reason = f"daily cap reached ({cfg.max_posts_per_day})"
+                elif self.store.posts_today(now, kind) >= kind_cap:
+                    # kind-specific cap: does not stop the other kind
+                    self.counts["skipped_limit"] += 1
+                    log.warning("X post NOT published (%s daily cap %s): %s", kind, kind_cap, text.replace("\n", " | "))
+                    continue
                 elif self.store.requests_last_30_days(now) >= cfg.max_requests_per_month:
                     stop_reason = f"monthly request cap reached ({cfg.max_requests_per_month})"
                 elif self._clock() - started > cfg.max_seconds_per_run:
@@ -130,7 +144,7 @@ class XPublisher:
             if (
                 stop_reason is None
                 and cfg.pacing
-                and self.store.posts_today(now) >= allowed_so_far(cfg.max_posts_per_day, now)
+                and self.store.posts_today(now, kind) >= allowed_so_far(kind_cap, now)
             ):
                 # not a hard stop: later runs get more room; stale odds are never recovered
                 self.counts["skipped_pacing"] += 1
@@ -145,7 +159,7 @@ class XPublisher:
             res = self._client().create_post_now(text)
             self.store.add_requests(res.requests_made, now)
             if res.outcome == Outcome.OK:
-                self.store.confirm(key, res.post_id or "", now)
+                self.store.confirm(key, res.post_id or "", now, kind)
                 self.counts["posted"] += 1
                 log.info("X post published via Buffer (id=%s)", res.post_id)
             elif res.outcome == Outcome.UNCERTAIN:

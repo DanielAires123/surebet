@@ -53,6 +53,7 @@ class XStore:
         self.data.setdefault("posted", {})
         self.data.setdefault("requests", {})
         self.data.setdefault("posts", {})
+        self.data.setdefault("posts_by_kind", {})
         self.data.setdefault("suspended_until", None)
 
     # --- dedupe -----------------------------------------------------------------------
@@ -63,10 +64,12 @@ class XStore:
         """Mark BEFORE sending so a crash/timeout/second publisher can never double-post."""
         self.data["posted"][key] = {"at": now.isoformat(), "status": status, "id": None}
 
-    def confirm(self, key: str, post_id: str, now: datetime) -> None:
+    def confirm(self, key: str, post_id: str, now: datetime, kind: str = "surebet") -> None:
         self.data["posted"][key] = {"at": now.isoformat(), "status": "ok", "id": post_id}
         d = _day(now)
         self.data["posts"][d] = int(self.data["posts"].get(d, 0)) + 1
+        by_kind = self.data["posts_by_kind"].setdefault(d, {})
+        by_kind[kind] = int(by_kind.get(kind, 0)) + 1
 
     def release(self, key: str) -> None:
         """Nothing reached Buffer (rejected/limit) → allow a later run to try again."""
@@ -77,8 +80,10 @@ class XStore:
         d = _day(now)
         self.data["requests"][d] = int(self.data["requests"].get(d, 0)) + n
 
-    def posts_today(self, now: datetime) -> int:
-        return int(self.data["posts"].get(_day(now), 0))
+    def posts_today(self, now: datetime, kind: Optional[str] = None) -> int:
+        if kind is None:
+            return int(self.data["posts"].get(_day(now), 0))
+        return int(self.data["posts_by_kind"].get(_day(now), {}).get(kind, 0))
 
     def requests_last_30_days(self, now: datetime) -> int:
         cutoff = _day(now - timedelta(days=29))
@@ -107,7 +112,7 @@ class XStore:
             except (KeyError, ValueError, TypeError):
                 del self.data["posted"][k]
         keep = _day(now - timedelta(days=COUNTER_TTL_DAYS))
-        for bucket in ("requests", "posts"):
+        for bucket in ("requests", "posts", "posts_by_kind"):
             for d in list(self.data[bucket]):
                 if d < keep:
                     del self.data[bucket][d]

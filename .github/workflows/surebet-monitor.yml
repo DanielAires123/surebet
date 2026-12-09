@@ -101,6 +101,9 @@ jobs:
           X_DRY_RUN: ${{ vars.X_DRY_RUN }}
           X_MAX_POSTS_PER_DAY: ${{ vars.X_MAX_POSTS_PER_DAY }}
           X_MAX_API_REQUESTS_PER_MONTH: ${{ vars.X_MAX_API_REQUESTS_PER_MONTH }}
+          X_MAX_SUREBETS_PER_DAY: ${{ vars.X_MAX_SUREBETS_PER_DAY }}
+          X_MAX_VALUEBETS_PER_DAY: ${{ vars.X_MAX_VALUEBETS_PER_DAY }}
+          X_VALUEBET_FILTERS: ${{ vars.X_VALUEBET_FILTERS }}
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi

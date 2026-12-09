@@ -133,10 +133,18 @@ def test_format_surebet_three_legs():
 
 
 def test_format_valuebet():
-    assert format_valuebet(vb()) == (
-        "💎 VALUEBET | +8.50% EV\n⚽ Team A vs Team B\nMarket: Over 2.5 Goals\n"
-        "Bookmaker: Bet365\nOdds: 2.15\nOdds subject to change. 18+"
+    v = vb()
+    v.fair_probability = Decimal("0.5")
+    assert format_valuebet(v) == (
+        "💎 VALUEBET | +8.50% EV\n⚽ Team A vs Team B\n\n"
+        "Bet365 @ 2.15 → Over 2.5 Goals\n📈 Fair odds ~2.00\n\n"
+        "⚠️ Not risk-free. Odds move fast. 18+"
     )
+
+
+def test_format_valuebet_without_fair_odds_and_within_limit():
+    text = format_valuebet(vb())
+    assert "Fair odds" not in text and "Not risk-free" in text and x_weighted_length(text) <= X_POST_MAX
 
 
 def test_format_never_exceeds_limit_and_compacts_without_changing_values():
@@ -462,3 +470,54 @@ def test_min_profit_floor_optional():
     p2, _ = publisher(ok_handler(calls))  # default: no floor
     p2.publish([arb(profit="0.001")])
     assert len(calls) == 1
+
+
+# ---------------- valuebets by filter + separate budgets ----------------
+def test_valuebets_only_for_listed_filters():
+    calls = []
+    other = vb().model_copy(update={"filter_id": "valuebet_tugas", "filter_name": "Tugas", "content_hash": "vb2"})
+    p, _ = publisher(ok_handler(calls), valuebet_filters=("tugas",))
+    p.publish([vb(), other])
+    texts = [c["variables"]["input"]["text"] for c in calls]
+    assert len(texts) == 1 and texts[0].startswith("💎 VALUEBET")
+
+
+def test_valuebet_filter_matches_id_or_name_case_insensitive(monkeypatch):
+    monkeypatch.setenv("X_VALUEBET_FILTERS", " Tugas , valuebet_max ")
+    assert load_x_config().valuebet_filters == ("tugas", "valuebet_max")
+
+
+def test_surebet_and_valuebet_have_separate_daily_caps():
+    calls = []
+    p, state = publisher(
+        ok_handler(calls), valuebet_filters=("tugas",), max_surebets_per_day=2, max_valuebets_per_day=1, max_posts_per_day=30
+    )
+    sbs = [arb(event=f"A{i} – B{i}", content_hash=f"s{i}") for i in range(4)]
+    vbs = [
+        vb().model_copy(update={"filter_id": "valuebet_tugas", "filter_name": "Tugas", "content_hash": f"v{i}", "event": f"V{i} – W{i}"})
+        for i in range(3)
+    ]
+    p.publish(sbs + vbs)
+    kinds = [c["variables"]["input"]["text"][:1] for c in calls]
+    assert kinds.count("🚨") == 2 and kinds.count("💎") == 1
+    assert state["posts_by_kind"]["2026-10-01"] == {"surebet": 2, "valuebet": 1}
+
+
+def test_total_daily_cap_still_applies():
+    calls = []
+    p, _ = publisher(ok_handler(calls), valuebet_filters=("tugas",), max_posts_per_day=3,
+                     max_surebets_per_day=20, max_valuebets_per_day=10)
+    sbs = [arb(event=f"A{i} – B{i}", content_hash=f"s{i}") for i in range(5)]
+    p.publish(sbs)
+    assert len(calls) == 3
+
+
+def test_valuebets_highest_ev_first():
+    calls = []
+    now = lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc)
+    mk = lambda i, ev: vb().model_copy(update={"filter_id": "valuebet_tugas", "filter_name": "Tugas", "content_hash": f"v{i}",
+                                               "event": f"E{i} – F{i}", "site_overvalue": Decimal(ev)})
+    pub = XPublisher(cfg(pacing=True, valuebet_filters=("tugas",), max_valuebets_per_day=10), {},
+                     client=client_for(ok_handler(calls)), now=now)
+    pub.publish([mk(1, "0.06"), mk(2, "0.20"), mk(3, "0.10")])
+    assert len(calls) == 1 and "E2 vs F2" in calls[0]["variables"]["input"]["text"]
