@@ -21,7 +21,7 @@ class Settings:
     telegram_chat_id: str
     telegram_arbitrage_thread_id: str | None = None  # forum topic: Arbitrage
     telegram_valuebet_thread_id: str | None = None  # forum topic: Value Bets
-    base_url: str = "https://pt.surebet.com"
+    base_url: str = "https://en.surebet.com"
     valuebet_validation_tolerance_pp: Decimal = Decimal("0.5")
     arbitrage_epsilon: Decimal = Decimal("0.001")
     arbitrage_profit_tolerance_pp: Decimal = Decimal("0.25")
@@ -70,7 +70,7 @@ def load_settings(*, require_credentials: bool = True) -> Settings:
         telegram_chat_id=chat,
         telegram_arbitrage_thread_id=arb_thread,
         telegram_valuebet_thread_id=vb_thread,
-        base_url=os.getenv("SUREBET_BASE_URL", "https://pt.surebet.com").rstrip("/"),
+        base_url=os.getenv("SUREBET_BASE_URL", "https://en.surebet.com").rstrip("/"),
         valuebet_validation_tolerance_pp=_dec("VALUEBET_VALIDATION_TOLERANCE_PP", "0.5"),
         arbitrage_epsilon=_dec("ARBITRAGE_EPSILON", "0.001"),
         arbitrage_profit_tolerance_pp=_dec("ARBITRAGE_PROFIT_TOLERANCE_PP", "0.25"),

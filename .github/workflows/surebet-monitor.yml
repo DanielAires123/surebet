@@ -93,7 +93,7 @@ jobs:
           TELEGRAM_VALUEBET_THREAD_ID: ${{ secrets.TELEGRAM_VALUEBET_THREAD_ID }}
           # legacy fallback if ARBITRAGE secret not set yet
           TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
-          SUREBET_BASE_URL: https://pt.surebet.com
+          SUREBET_BASE_URL: https://en.surebet.com
           # Optional X (Twitter) publishing via Buffer. Off unless X_POSTING_ENABLED=true (repo variable).
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}

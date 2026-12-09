@@ -1,6 +1,6 @@
 # SureBet Monitor
 
-Monitorização automática da tua conta [pt.surebet.com](https://pt.surebet.com) com **Playwright + Chromium**.  
+Monitorização automática da tua conta [en.surebet.com](https://en.surebet.com) com **Playwright + Chromium**.  
 Extrai Valuebets / Surebets dos presets guardados, valida a matemática, deduplica e envia alertas **Telegram**.
 
 **Não** faz apostas. **Não** contorna CAPTCHA / Cloudflare. **Não** usa API SureBet.
