@@ -69,19 +69,67 @@ def publisher(handler, state=None, **cfg_kw):
 
 
 # ---------------- formatting ----------------
-def test_format_surebet_matches_spec_example():
-    text = format_surebet(arb())
-    assert text == (
-        "🚨 SUREBET | 5.53%\n⚽ Real Betis vs Como\n"
-        "Bet7: Total abaixo 0.5 - bolas na trave @ 1.95\n"
-        "Slottica: Total acima 0.5 - bolas na trave @ 2.30\nOdds subject to change. 18+"
+def with_stakes(a: Arbitrage, total="100") -> Arbitrage:
+    from surebet.validation import attach_bookmakers, calculate_stakes
+
+    plan = calculate_stakes([o.odds for o in a.outcomes], Decimal(total))
+    a.stakes = attach_bookmakers(plan, [o.bookmaker for o in a.outcomes])
+    return a
+
+
+AH = "to win with a handicap of 0 (Asian handicap) - goals"
+
+
+def asian() -> Arbitrage:
+    a = arb(event="Etihad AL Gharafa – AL Rayyan Nextgen", odds=("3.24", "1.78"), profit="0.1488")
+    a.outcomes[0].market_raw = "Etihad AL Gharafa " + AH
+    a.outcomes[1].market_raw = "Al Rayyan II " + AH
+    return with_stakes(a)
+
+
+def test_format_surebet_template_with_shared_market_and_stake():
+    a = asian()
+    profit = f"{a.stakes.profit:.2f}"
+    assert format_surebet(a) == (
+        "🚨 SUREBET | 14.88%\n⚽ Etihad AL Gharafa vs AL Rayyan Nextgen\n\n"
+        "Bet7 @ 3.24 → Etihad AL Gharafa\nSlottica @ 1.78 → Al Rayyan II\n"
+        f"Market: {AH}\n\n"
+        f"💶 €100 staked → ~€{profit} locked profit\n⏱ Odds move fast. 18+"
     )
+    assert Decimal(profit) > 0
+
+
+def test_stake_profit_is_guaranteed_payout_minus_total():
+    a = asian()
+    payouts = [leg.stake * leg.odds for leg in a.stakes.legs]
+    assert abs(min(payouts) - Decimal(100) - a.stakes.profit) < Decimal("0.05")
+
+
+def test_unshared_market_keeps_full_leg_text_and_no_market_line():
+    text = format_surebet(with_stakes(arb()))
+    assert "Market:" not in text
+    assert "Bet7 @ 1.95 → Total abaixo 0.5 - bolas na trave" in text
+    assert "Slottica @ 2.30 → Total acima 0.5 - bolas na trave" in text
+
+
+def test_no_stake_plan_means_no_stake_line():
+    text = format_surebet(arb())
+    assert "staked" not in text and text.endswith("18+")
+
+
+def test_stake_line_dropped_before_values_when_tight():
+    a = with_stakes(arb(odds=("1.84", "3.73", "3.11"), event="Borussia Mönchengladbach – Wolverhampton Wanderers"))
+    for o in a.outcomes:
+        o.market_raw = "1st half Team 1 total over 2.5 corners"
+    text = format_surebet(a)
+    assert text is not None and x_weighted_length(text) <= X_POST_MAX
+    assert text.count("@") == 3 and "staked" not in text and "5.53%" in text
 
 
 def test_format_surebet_three_legs():
     text = format_surebet(arb(odds=("1.84", "3.73", "3.11")))
     assert text.count("@") == 3
-    assert "22Bet: Total ≥1 - bolas na trave @ 3.11" in text and "Bet7: Total abaixo 0.5 - bolas na trave @ 1.84" in text
+    assert "22Bet @ 3.11 → Total ≥1 - bolas na trave" in text and "Bet7 @ 1.84 → Total abaixo 0.5 - bolas na trave" in text
 
 
 def test_format_valuebet():

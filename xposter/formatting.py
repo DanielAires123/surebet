@@ -95,30 +95,99 @@ def _fit(variants: list[str], *, what: str) -> Optional[str]:
     return None
 
 
-def format_surebet(arb: Arbitrage) -> Optional[str]:
-    """Surebet post, or None when it cannot be shown completely within the limit."""
+def _split_common_market(texts: list[str]) -> Optional[tuple[str, list[str]]]:
+    """Hoist a market text shared by every leg: ("market", [per-leg remainder, ...]).
+
+    Only a word-level common *suffix* of >= 3 words is hoisted, and only when it does not
+    start with a number and the remainders carry no digits (i.e. they are team names).
+    Otherwise None — legs then keep their full, untouched text.
+    """
+    if len(texts) < 2:
+        return None
+    words = [t.split() for t in texts]
+    n = 0
+    while all(len(w) > n for w in words) and len({w[-1 - n].casefold() for w in words}) == 1:
+        n += 1
+    while n >= 3 and any(len(w) == n for w in words):
+        n -= 1
+    if n < 3:
+        return None
+    suffix = " ".join(words[0][-n:])
+    rest = [" ".join(w[:-n]) for w in words]
+    if suffix[0].isdigit() or any(any(c.isdigit() for c in r) for r in rest):
+        return None
+    if len({r.casefold() for r in rest}) != len(rest):
+        return None
+    return suffix, rest
+
+
+def _stake_line(arb: Arbitrage, currency: str) -> Optional[str]:
+    plan = arb.stakes
+    if plan is None or plan.total <= 0 or plan.profit <= 0:
+        return None
+    total = f"{plan.total:.0f}" if plan.total == plan.total.to_integral_value() else f"{plan.total:.2f}"
+    return f"{currency}{total} staked → ~{currency}{plan.profit:.2f} locked profit"
+
+
+def format_surebet(arb: Arbitrage, currency: str = "€") -> Optional[str]:
+    """Surebet post, or None when it cannot be shown completely within the limit.
+
+    Layout (decoration is dropped step by step to fit X's limit; values are never altered):
+
+        🚨 SUREBET | 14.88%
+        ⚽ Home vs Away
+
+        Bet7 @ 3.24 → Home to win
+        22Bet @ 1.78 → Away to win
+        Market: <text shared by all legs>
+
+        💶 €100 staked → ~€14.88 locked profit
+        ⏱ Odds move fast. 18+
+    """
     if not arb.outcomes:
         log.warning("X post skipped — surebet without outcomes (%s)", arb.event)
         return None
-    profit = _profit(arb)
-    emoji, sport_suffix = _sport_prefix(arb.sport)
     event = _event(arb.event)
     if not event:
         log.warning("X post skipped — surebet without event name")
         return None
+    profit = _profit(arb)
+    emoji, sport_suffix = _sport_prefix(arb.sport)
 
+    texts = [_clean(o.market_raw) or "n/a" for o in arb.outcomes]
+    split = _split_common_market(texts)
+    market_line: Optional[str] = None
+    if split:
+        market_line, texts = f"Market: {split[0]}", split[1]
     legs = [
-        f"{_clean(o.bookmaker) or '?'}: {_clean(o.market_raw) or 'n/a'} @ {_odds(o.odds)}"
-        for o in arb.outcomes
+        f"{_clean(o.bookmaker) or '?'} @ {_odds(o.odds)} → {t}" for o, t in zip(arb.outcomes, texts)
     ]
-    head = "🚨 SUREBET" + (f" | {format_percent(profit)}" if profit is not None else "")
-    short_head = "SUREBET" + (f" | {format_percent(profit)}" if profit is not None else "")
+    stake = _stake_line(arb, currency)
+    pct = f" | {format_percent(profit)}" if profit is not None else ""
 
+    # (decorated, blank_lines, with_stake, disclaimer)
+    plans = [
+        (True, True, True, "⏱ Odds move fast. 18+"),
+        (True, False, True, "⏱ Odds move fast. 18+"),
+        (True, False, True, "Odds move fast. 18+"),
+        (True, False, False, "Odds move fast. 18+"),
+        (True, False, False, "18+"),
+        (False, False, False, "18+"),
+    ]
     variants = []
-    for disc in _DISCLAIMERS:
-        variants.append("\n".join([head, f"{emoji} {event}{sport_suffix}", *legs, disc]))
-    for disc in _DISCLAIMERS:  # decoration-free fallback
-        variants.append("\n".join([short_head, f"{event}{sport_suffix}", *legs, disc]))
+    for decorated, blanks, with_stake, disc in plans:
+        head = ("🚨 " if decorated else "") + "SUREBET" + pct
+        ev = (f"{emoji} " if decorated else "") + event + sport_suffix
+        blocks = [[head, ev], [*legs, *([market_line] if market_line else [])]]
+        if with_stake and stake:
+            blocks.append([("💶 " if decorated else "") + stake, disc])
+        else:
+            blocks.append([disc])
+        if blanks:
+            text = "\n\n".join("\n".join(b) for b in blocks)
+        else:
+            text = "\n".join(line for b in blocks for line in b)
+        variants.append(text)
     return _fit(variants, what=f"surebet {event}")
 
 
