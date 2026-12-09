@@ -1,0 +1,113 @@
+"""Persistent X state: dedupe keys + request/post counters.
+
+Lives inside ``data/state.json`` (published to the ``bot-state`` branch by the existing
+workflow) under the ``x_publisher`` key, so it survives temporary GitHub runners without
+touching the Telegram dedupe data.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Optional
+
+from surebet.deduplication import _sha
+from surebet.models import Arbitrage, ValueBet
+
+POSTED_TTL = timedelta(days=3)
+COUNTER_TTL_DAYS = 35
+
+
+def _day(now: datetime) -> str:
+    return now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def dedupe_key(item: Arbitrage | ValueBet) -> str:
+    """Same opportunity AND same odds → same key (event/market/period/selection/bookmaker)."""
+    if isinstance(item, Arbitrage):
+        base = item.content_hash or _sha(
+            item.event_id or item.event or "",
+            item.market_type or "",
+            item.period or "",
+            *sorted(f"{o.bookmaker}|{o.market_raw}" for o in item.outcomes),
+        )
+        odds = ",".join(sorted(f"{o.odds:.2f}" for o in item.outcomes))
+        return "surebet:" + hashlib.sha256(f"{base}|{odds}".encode()).hexdigest()[:32]
+    base = item.content_hash or _sha(
+        item.event_id or item.event or "",
+        item.bookmaker or "",
+        item.market_raw or "",
+        item.period or "",
+        item.selection or "",
+    )
+    odds = "" if item.odds is None else f"{Decimal(item.odds):.2f}"
+    return "valuebet:" + hashlib.sha256(f"{base}|{odds}".encode()).hexdigest()[:32]
+
+
+class XStore:
+    """Thin wrapper over the plain dict kept in StateStore.x_state."""
+
+    def __init__(self, data: dict[str, Any]):
+        self.data = data
+        self.data.setdefault("posted", {})
+        self.data.setdefault("requests", {})
+        self.data.setdefault("posts", {})
+        self.data.setdefault("suspended_until", None)
+
+    # --- dedupe -----------------------------------------------------------------------
+    def already_handled(self, key: str) -> bool:
+        return key in self.data["posted"]
+
+    def reserve(self, key: str, now: datetime, status: str = "pending") -> None:
+        """Mark BEFORE sending so a crash/timeout/second publisher can never double-post."""
+        self.data["posted"][key] = {"at": now.isoformat(), "status": status, "id": None}
+
+    def confirm(self, key: str, post_id: str, now: datetime) -> None:
+        self.data["posted"][key] = {"at": now.isoformat(), "status": "ok", "id": post_id}
+        d = _day(now)
+        self.data["posts"][d] = int(self.data["posts"].get(d, 0)) + 1
+
+    def release(self, key: str) -> None:
+        """Nothing reached Buffer (rejected/limit) → allow a later run to try again."""
+        self.data["posted"].pop(key, None)
+
+    # --- counters ---------------------------------------------------------------------
+    def add_requests(self, n: int, now: datetime) -> None:
+        d = _day(now)
+        self.data["requests"][d] = int(self.data["requests"].get(d, 0)) + n
+
+    def posts_today(self, now: datetime) -> int:
+        return int(self.data["posts"].get(_day(now), 0))
+
+    def requests_last_30_days(self, now: datetime) -> int:
+        cutoff = _day(now - timedelta(days=29))
+        return sum(int(v) for d, v in self.data["requests"].items() if d >= cutoff)
+
+    # --- suspension -------------------------------------------------------------------
+    def suspended(self, now: datetime) -> bool:
+        raw = self.data.get("suspended_until")
+        if not raw:
+            return False
+        try:
+            return datetime.fromisoformat(raw) > now
+        except ValueError:
+            return False
+
+    def suspend_until(self, until: datetime) -> None:
+        self.data["suspended_until"] = until.isoformat()
+
+    # --- housekeeping -----------------------------------------------------------------
+    def prune(self, now: datetime) -> None:
+        cutoff = now - POSTED_TTL
+        for k, v in list(self.data["posted"].items()):
+            try:
+                if datetime.fromisoformat(v["at"]) < cutoff:
+                    del self.data["posted"][k]
+            except (KeyError, ValueError, TypeError):
+                del self.data["posted"][k]
+        keep = _day(now - timedelta(days=COUNTER_TTL_DAYS))
+        for bucket in ("requests", "posts"):
+            for d in list(self.data[bucket]):
+                if d < keep:
+                    del self.data[bucket][d]

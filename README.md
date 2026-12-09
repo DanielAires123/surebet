@@ -149,3 +149,20 @@ Runners são efémeros. O workflow grava só `state.json` (hashes / last odds / 
 ## Estrutura
 
 Ver `docs/superpowers/specs/2026-09-29-surebet-monitor-design.md` e o plano em `docs/superpowers/plans/`.
+
+## Optional: publish Surebets to X via Buffer
+
+Independent of Telegram, **off by default**, surebets only (valuebets are skipped unless `X_POST_VALUEBETS=true`).
+Code lives in `xposter/`; the monitor only hands it the already-selected bets after all Telegram sends.
+
+| Variable | Where | Default |
+| --- | --- | --- |
+| `BUFFER_API_KEY`, `BUFFER_CHANNEL_ID` | GitHub **Secrets** | – |
+| `X_POSTING_ENABLED` | GitHub **Variable** | `false` |
+| `X_DRY_RUN` | GitHub **Variable** | `true` (logs the text, posts nothing) |
+| `X_MAX_POSTS_PER_DAY` | GitHub Variable | `25` |
+| `X_MAX_API_REQUESTS_PER_MONTH` | GitHub Variable | `900` (Buffer Free = 1,000 / 30 days) |
+
+Go live: set `X_POSTING_ENABLED=true`, check the `[X dry-run]` log lines, then set `X_DRY_RUN=false`.
+Stop X only: set `X_POSTING_ENABLED=false` (Telegram is unaffected).
+Dedupe and counters are stored in `state.json` (`bot-state` branch) under `x_publisher`.

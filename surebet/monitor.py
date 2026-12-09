@@ -45,6 +45,7 @@ from surebet.valuebets import extract_valuebets
 from telegram.bot import TelegramBot
 from telegram.callbacks import poll_callbacks
 from telegram.formatting import format_error_alert, format_filter_caption
+from xposter.publisher import publish_pending
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ def process_filter(
     bot: TelegramBot,
     dry_run: bool,
     content_sent_this_run: set[str],
+    x_queue: list | None = None,
 ) -> FilterRunStats:
     stats = FilterRunStats(filter_id=filt.id, filter_name=filt.name)
     log.info("Filter: %s", filt.name)
@@ -198,6 +200,8 @@ def process_filter(
     # Highest ROI first — detail lines: top 3 with ROI > 5%; header counts all novas
     pending.sort(key=lambda pair: _item_roi(pair[0]), reverse=True)
     items = [it for it, _ in pending]
+    if x_queue is not None:
+        x_queue.extend(items)  # consumed after all Telegram sends (optional X publishing)
     top = [it for it in items if _item_roi(it) > Decimal("0.05")][:3]
 
     if pending and _want_overview_shot(filt.screenshot_mode, [r for _, r in pending]):
@@ -273,6 +277,7 @@ def run_monitor(
 
     run = RunStats(filters_configured=len(app.filters), filters_processed=0)
     content_sent_this_run: set[str] = set()
+    x_queue: list = []
     log.info("Starting monitor")
 
     try:
@@ -318,6 +323,7 @@ def run_monitor(
                         bot=bot,
                         dry_run=dry_run,
                         content_sent_this_run=content_sent_this_run,
+                        x_queue=x_queue,
                     )
                     fr.ok = True
                     run.successful += 1
@@ -369,6 +375,9 @@ def run_monitor(
 
     run.duration_seconds = time.time() - started
     _log_summary(run)
+
+    # Optional X publishing — after every Telegram send; never raises
+    publish_pending(state.x_state, x_queue, force_dry_run=dry_run)
 
     # Drain any pending Apostei/Não clicks
     if not dry_run:

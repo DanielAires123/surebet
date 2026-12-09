@@ -94,6 +94,13 @@ jobs:
           # legacy fallback if ARBITRAGE secret not set yet
           TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
           SUREBET_BASE_URL: https://pt.surebet.com
+          # Optional X (Twitter) publishing via Buffer. Off unless X_POSTING_ENABLED=true (repo variable).
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+          X_POSTING_ENABLED: ${{ vars.X_POSTING_ENABLED }}
+          X_DRY_RUN: ${{ vars.X_DRY_RUN }}
+          X_MAX_POSTS_PER_DAY: ${{ vars.X_MAX_POSTS_PER_DAY }}
+          X_MAX_API_REQUESTS_PER_MONTH: ${{ vars.X_MAX_API_REQUESTS_PER_MONTH }}
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi

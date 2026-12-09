@@ -36,6 +36,7 @@ class StateStore:
         self.pending_alerts: dict[str, PendingAlert] = {}  # short_id -> alert
         self.bets: dict[str, TrackedBet] = {}  # bet id -> bet
         self.telegram_update_offset: int = 0
+        self.x_state: dict[str, Any] = {}  # opaque; owned by xposter (X/Buffer publishing)
 
     def load(self) -> None:
         if not self.path.exists():
@@ -50,6 +51,7 @@ class StateStore:
         }
         self.bets = {k: TrackedBet.model_validate(v) for k, v in (data.get("bets") or {}).items()}
         self.telegram_update_offset = int(data.get("telegram_update_offset") or 0)
+        self.x_state = dict(data.get("x_publisher") or {})
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,6 +71,8 @@ class StateStore:
             "bets": {k: v.model_dump(mode="json") for k, v in self.bets.items()},
             "telegram_update_offset": self.telegram_update_offset,
         }
+        if self.x_state:
+            payload["x_publisher"] = self.x_state
         text = json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default)
         self.path.write_text(text + "\n", encoding="utf-8")
 
