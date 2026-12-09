@@ -54,6 +54,7 @@ class XStore:
         self.data.setdefault("requests", {})
         self.data.setdefault("posts", {})
         self.data.setdefault("posts_by_kind", {})
+        self.data.setdefault("history", [])  # one compact record per published post (for recaps)
         self.data.setdefault("suspended_until", None)
 
     # --- dedupe -----------------------------------------------------------------------
@@ -70,6 +71,9 @@ class XStore:
         self.data["posts"][d] = int(self.data["posts"].get(d, 0)) + 1
         by_kind = self.data["posts_by_kind"].setdefault(d, {})
         by_kind[kind] = int(by_kind.get(kind, 0)) + 1
+
+    def add_history(self, now: datetime, kind: str, pct: str, eur: Optional[str], books: list[str]) -> None:
+        self.data["history"].append({"at": now.isoformat(), "kind": kind, "pct": pct, "eur": eur, "books": books})
 
     def release(self, key: str) -> None:
         """Nothing reached Buffer (rejected/limit) → allow a later run to try again."""
@@ -111,6 +115,19 @@ class XStore:
                     del self.data["posted"][k]
             except (KeyError, ValueError, TypeError):
                 del self.data["posted"][k]
+        hist_cutoff = now - timedelta(days=COUNTER_TTL_DAYS)
+        kept = []
+        for r in self.data["history"]:
+            try:
+                if datetime.fromisoformat(r["at"]) >= hist_cutoff:
+                    kept.append(r)
+            except (KeyError, ValueError, TypeError):
+                pass
+        self.data["history"] = kept
+        recaps = self.data.get("recaps", {})
+        for k in list(recaps):
+            if k.split(":", 1)[-1] < _day(now - timedelta(days=COUNTER_TTL_DAYS)):
+                del recaps[k]
         keep = _day(now - timedelta(days=COUNTER_TTL_DAYS))
         for bucket in ("requests", "posts", "posts_by_kind"):
             for d in list(self.data[bucket]):

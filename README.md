@@ -165,6 +165,8 @@ Code lives in `xposter/`; the monitor only hands it the already-selected bets af
 
 Posting is paced: the daily cap is spread evenly over the UTC day (`X_PACING=true`) and the highest-profit surebet is always posted first. Optional floor: `X_MIN_PROFIT` (percent points, default off).
 
+Recaps (`X_RECAPS`, default on): the first monitor run at or after 22:00 UTC posts a daily recap of what was published (Sundays also weekly, last day of the month also monthly). Figures are theoretical and say so; they use ~35 extra requests/month from a reserved headroom.
+
 Go live: set `X_POSTING_ENABLED=true`, check the `[X dry-run]` log lines, then set `X_DRY_RUN=false`.
 Stop X only: set `X_POSTING_ENABLED=false` (Telegram is unaffected).
 Dedupe and counters are stored in `state.json` (`bot-state` branch) under `x_publisher`.

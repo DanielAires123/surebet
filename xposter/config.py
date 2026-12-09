@@ -43,6 +43,9 @@ class XConfig:
     max_valuebets_per_day: int = 10
     max_requests_per_month: int = 900
     valuebet_filters: tuple[str, ...] = ()  # X_VALUEBET_FILTERS — filter ids/names allowed on X
+    recaps: bool = True  # X_RECAPS — daily/weekly/monthly summaries
+    recap_hour_utc: int = 22  # X_RECAP_HOUR_UTC
+    recap_reserved_requests: int = 60  # extra monthly requests kept for recaps (~35 needed)
     pacing: bool = True  # X_PACING — spread the daily cap evenly over the UTC day
     min_profit_pct: Decimal = Decimal("0")  # X_MIN_PROFIT — optional floor, percent points (0 = off)
     http_timeout_seconds: float = 10.0
@@ -77,6 +80,8 @@ def load_x_config() -> XConfig:
         valuebet_filters=tuple(
             f.strip().casefold() for f in os.getenv("X_VALUEBET_FILTERS", "").split(",") if f.strip()
         ),
+        recaps=_bool("X_RECAPS", True),
+        recap_hour_utc=_int("X_RECAP_HOUR_UTC", 22),
         pacing=_bool("X_PACING", True),
         min_profit_pct=_dec("X_MIN_PROFIT", "0"),
         http_timeout_seconds=_float("X_HTTP_TIMEOUT_SECONDS", 10.0),

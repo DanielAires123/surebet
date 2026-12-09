@@ -14,6 +14,7 @@ from surebet.models import Arbitrage, ValueBet
 from xposter.buffer_client import BufferClient, Outcome
 from xposter.config import XConfig, load_x_config
 from xposter.formatting import format_surebet, format_valuebet
+from xposter.recap import publish_recaps
 from xposter.store import XStore, dedupe_key
 
 log = logging.getLogger(__name__)
@@ -64,6 +65,19 @@ class XPublisher:
                 max_retry_after=self.cfg.max_retry_after_seconds,
             )
         return self.client
+
+    def _record(self, it: Arbitrage | ValueBet, kind: str, now: datetime) -> None:
+        """Compact record of a published post, used only by the recaps."""
+        try:
+            pct = f"{_profit(it) * 100:.2f}"
+            if isinstance(it, Arbitrage):
+                eur = f"{it.stakes.profit:.2f}" if it.stakes is not None and it.stakes.profit > 0 else None
+                books = sorted({o.bookmaker for o in it.outcomes if o.bookmaker})
+            else:
+                eur, books = None, [it.bookmaker] if it.bookmaker else []
+            self.store.add_history(now, kind, pct, eur, books)
+        except Exception:  # noqa: BLE001 — recap bookkeeping must never affect posting
+            log.exception("could not record X post for recaps")
 
     def _eligible(self, items: Sequence[Arbitrage | ValueBet]) -> list[Arbitrage | ValueBet]:
         out = []
@@ -160,6 +174,7 @@ class XPublisher:
             self.store.add_requests(res.requests_made, now)
             if res.outcome == Outcome.OK:
                 self.store.confirm(key, res.post_id or "", now, kind)
+                self._record(it, kind, now)
                 self.counts["posted"] += 1
                 log.info("X post published via Buffer (id=%s)", res.post_id)
             elif res.outcome == Outcome.UNCERTAIN:
@@ -200,7 +215,12 @@ def publish_pending(
 
             cfg = replace(cfg, dry_run=True)
         with _lock:
-            return XPublisher(cfg, x_state, client=client).publish(items)
+            counts = XPublisher(cfg, x_state, client=client).publish(items)
+            try:
+                publish_recaps(x_state, cfg, client=client)
+            except Exception:  # noqa: BLE001
+                log.exception("X recap failed (ignored; Telegram unaffected)")
+            return counts
     except Exception:  # noqa: BLE001 — isolation is the whole point
         log.exception("X publishing failed (ignored; Telegram unaffected)")
         return {}

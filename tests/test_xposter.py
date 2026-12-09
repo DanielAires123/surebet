@@ -47,7 +47,7 @@ def vb() -> ValueBet:
 
 
 def cfg(**kw) -> XConfig:
-    base = dict(enabled=True, dry_run=False, api_key="secret-key", channel_id="chan1", pacing=False)
+    base = dict(enabled=True, dry_run=False, api_key="secret-key", channel_id="chan1", pacing=False, recaps=False)
     base.update(kw)
     return XConfig(**base)
 
@@ -521,3 +521,108 @@ def test_valuebets_highest_ev_first():
                      client=client_for(ok_handler(calls)), now=now)
     pub.publish([mk(1, "0.06"), mk(2, "0.20"), mk(3, "0.10")])
     assert len(calls) == 1 and "E2 vs F2" in calls[0]["variables"]["input"]["text"]
+
+
+# ---------------- recaps ----------------
+from datetime import date
+
+from xposter.recap import build_recap, due_recaps, publish_recaps
+
+
+def rec(day, kind="surebet", pct="9.00", eur="9.00", books=("22Bet", "Bet7"), hour=10):
+    return {"at": datetime(2026, 12, day, hour, 0, tzinfo=timezone.utc).isoformat(), "kind": kind,
+            "pct": pct, "eur": eur if kind == "surebet" else None, "books": list(books)}
+
+
+def test_publishing_records_history_for_recaps():
+    p, state = publisher(ok_handler([]), valuebet_filters=("tugas",))
+    p.publish([with_stakes(arb()),
+               vb().model_copy(update={"filter_id": "valuebet_tugas", "filter_name": "Tugas", "content_hash": "v9"})])
+    kinds = sorted(r["kind"] for r in state["history"])
+    assert kinds == ["surebet", "valuebet"]
+    sb = next(r for r in state["history"] if r["kind"] == "surebet")
+    assert sb["pct"] == "5.53" and Decimal(sb["eur"]) > 0 and "Bet7" in sb["books"]
+
+
+def test_daily_recap_text():
+    hist = [rec(9, pct="10.00", eur="10.00"), rec(9, pct="8.00", eur="8.00"), rec(9, "valuebet", pct="9.10"), rec(8)]
+    text = build_recap("daily", date(2026, 12, 9), hist)
+    assert text == (
+        "📊 DAILY RECAP | 9 Dec\n🚨 2 surebets posted\nAvg profit 9.0% · Best 10.00%\n"
+        "💎 1 valuebet · Avg EV +9.1%\n\n"
+        "💶 €100 on every surebet → ~€18 theoretical profit\n⚠️ Theoretical figures. Odds move fast. 18+"
+    )
+
+
+def test_weekly_and_monthly_recaps_add_books_and_busiest_day():
+    hist = [rec(d) for d in (3, 3, 3, 5, 9)]
+    weekly = build_recap("weekly", date(2026, 12, 9), hist)
+    assert "WEEKLY RECAP | 3 Dec–9 Dec" in weekly and "Most seen: 22Bet, Bet7" in weekly
+    assert "Busiest day: Thu 3 Dec (3 posts)" in weekly
+    monthly = build_recap("monthly", date(2026, 12, 31), hist + [rec(1)])
+    assert "MONTHLY RECAP | Dec 2026" in monthly and "6 surebets posted" in monthly
+
+
+def test_recap_within_limit_and_none_when_nothing_posted():
+    big = [rec(d, books=("Bet365", "Betway", "Pinnacle")) for d in range(1, 10) for _ in range(3)]
+    text = build_recap("weekly", date(2026, 12, 9), big)
+    assert x_weighted_length(text) <= X_POST_MAX
+    assert build_recap("daily", date(2026, 12, 9), [rec(8)]) is None
+
+
+def test_due_recaps_sunday_and_month_end():
+    kinds = lambda d: [k for k, _ in due_recaps(datetime(2026, 12, d, 22, 5, tzinfo=timezone.utc))]
+    assert kinds(9) == ["daily"]  # Wednesday
+    assert kinds(13) == ["daily", "weekly"]  # Sunday
+    assert kinds(31) == ["daily", "monthly"]  # last day of month (Thursday)
+
+
+def recap_env(calls, state, hour=22, day=9, **kw):
+    c = cfg(recaps=True, **kw)
+    now = datetime(2026, 12, day, hour, 8, tzinfo=timezone.utc)
+    return c, now, client_for(ok_handler(calls))
+
+
+def test_recap_posts_once_at_22_utc_and_not_before():
+    calls, state = [], {"history": [rec(9)]}
+    c, now, cl = recap_env(calls, state, hour=21)
+    assert publish_recaps(state, c, client=cl, now=now) == [] and calls == []
+    c, now, cl = recap_env(calls, state, hour=22)
+    assert publish_recaps(state, c, client=cl, now=now) == ["daily"] and len(calls) == 1
+    publish_recaps(state, c, client=cl, now=now.replace(minute=53))  # later run, same evening
+    assert len(calls) == 1 and state["requests"]["2026-12-09"] == 1
+
+
+def test_recap_dry_run_logs_only(caplog):
+    calls, state = [], {"history": [rec(9)]}
+    c, now, cl = recap_env(calls, state, dry_run=True)
+    with caplog.at_level(logging.INFO):
+        publish_recaps(state, c, client=cl, now=now)
+    assert calls == [] and "DAILY RECAP" in caplog.text and "recaps" not in state or not state.get("recaps")
+
+
+def test_recap_uses_reserved_request_headroom_but_not_beyond():
+    calls = []
+    state = {"history": [rec(9)], "requests": {"2026-12-05": 930}}  # cap 900 + 60 reserve
+    c, now, cl = recap_env(calls, state, max_requests_per_month=900)
+    assert publish_recaps(state, c, client=cl, now=now) == ["daily"]
+    state2 = {"history": [rec(9)], "requests": {"2026-12-05": 965}}
+    assert publish_recaps(state2, c, client=cl, now=now) == [] and len(calls) == 1
+
+
+def test_recap_retry_after_rejection_and_failure_isolation():
+    state = {"history": [rec(9)]}
+    c, now, _ = recap_env([], state)
+    bad = client_for(lambda r: httpx.Response(200, json={"data": {"createPost": {"message": "Invalid channel"}}}))
+    assert publish_recaps(state, c, client=bad, now=now) == []
+    assert "daily:2026-12-09" not in state["recaps"]  # retried by the next run
+    calls = []
+    assert publish_recaps(state, c, client=client_for(ok_handler(calls)), now=now) == ["daily"]
+
+
+def test_recaps_disabled_flag():
+    calls = []
+    state = {"history": [rec(9)]}
+    c = cfg(recaps=False)
+    assert publish_recaps(state, c, client=client_for(ok_handler(calls)),
+                          now=datetime(2026, 12, 9, 22, 8, tzinfo=timezone.utc)) == [] and calls == []
