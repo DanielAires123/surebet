@@ -80,7 +80,12 @@ class XPublisher:
         # best opportunity first, so the paced budget always goes to the highest profit
         items = sorted(self._eligible(items), key=_profit, reverse=True)
         if not items:
+            log.info("X publishing: no new surebets this run (no Buffer request made)")
             return self.counts  # no new bets → no Buffer request at all
+        log.info(
+            "X publishing: %s candidate(s), mode=%s, credentials=%s",
+            len(items), "DRY-RUN" if cfg.dry_run else "LIVE", "yes" if cfg.has_credentials else "NO",
+        )
 
         dry = cfg.dry_run
         if not dry and not cfg.has_credentials:
@@ -174,6 +179,7 @@ def publish_pending(
     try:
         cfg = config or load_x_config()
         if not cfg.enabled:
+            log.info("X publishing: disabled (set X_POSTING_ENABLED=true to enable)")
             return {}
         if force_dry_run and not cfg.dry_run:
             from dataclasses import replace
