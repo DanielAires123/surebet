@@ -163,6 +163,8 @@ Code lives in `xposter/`; the monitor only hands it the already-selected bets af
 | `X_MAX_POSTS_PER_DAY` | GitHub Variable | `25` |
 | `X_MAX_API_REQUESTS_PER_MONTH` | GitHub Variable | `900` (Buffer Free = 1,000 / 30 days) |
 
+Posting is paced: the daily cap is spread evenly over the UTC day (`X_PACING=true`) and the highest-profit surebet is always posted first. Optional floor: `X_MIN_PROFIT` (percent points, default off).
+
 Go live: set `X_POSTING_ENABLED=true`, check the `[X dry-run]` log lines, then set `X_DRY_RUN=false`.
 Stop X only: set `X_POSTING_ENABLED=false` (Telegram is unaffected).
 Dedupe and counters are stored in `state.json` (`bot-state` branch) under `x_publisher`.

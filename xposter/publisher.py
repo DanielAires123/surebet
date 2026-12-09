@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Callable, Optional, Sequence
 
 from surebet.models import Arbitrage, ValueBet
@@ -17,6 +19,21 @@ from xposter.store import XStore, dedupe_key
 log = logging.getLogger(__name__)
 
 _lock = threading.Lock()  # one publisher at a time inside a process
+
+
+def _profit(it: Arbitrage | ValueBet) -> Decimal:
+    if isinstance(it, ValueBet):
+        v = it.calculated_ev if it.calculated_ev is not None else it.site_overvalue
+    else:
+        v = it.calculated_profit if it.calculated_profit is not None else it.site_profit
+    return v if v is not None else Decimal("-999")
+
+
+def allowed_so_far(cap: int, now: datetime) -> int:
+    """Posts allowed by `now` when `cap` is spread evenly over the UTC day."""
+    n = now.astimezone(timezone.utc)
+    frac = (n.hour * 3600 + n.minute * 60 + n.second) / 86400
+    return min(cap, max(1, math.ceil(cap * frac))) if cap > 0 else 0
 
 
 class XPublisher:
@@ -34,7 +51,7 @@ class XPublisher:
         self._now = now
         self._clock = clock
         self.client = client
-        self.counts = {"posted": 0, "dry_run": 0, "duplicate": 0, "skipped_limit": 0, "skipped_format": 0, "failed": 0}
+        self.counts = {"posted": 0, "dry_run": 0, "duplicate": 0, "skipped_limit": 0, "skipped_pacing": 0, "skipped_min_profit": 0, "skipped_format": 0, "failed": 0}
 
     def _client(self) -> BufferClient:
         if self.client is None:
@@ -60,7 +77,8 @@ class XPublisher:
         cfg = self.cfg
         if not cfg.enabled:
             return self.counts
-        items = self._eligible(items)
+        # best opportunity first, so the paced budget always goes to the highest profit
+        items = sorted(self._eligible(items), key=_profit, reverse=True)
         if not items:
             return self.counts  # no new bets → no Buffer request at all
 
@@ -78,6 +96,10 @@ class XPublisher:
             text = format_surebet(it) if isinstance(it, Arbitrage) else format_valuebet(it)
             if text is None:
                 self.counts["skipped_format"] += 1
+                continue
+
+            if cfg.min_profit_pct > 0 and _profit(it) * 100 < cfg.min_profit_pct:
+                self.counts["skipped_min_profit"] += 1
                 continue
 
             key = dedupe_key(it)
@@ -100,6 +122,15 @@ class XPublisher:
                     stop_reason = f"monthly request cap reached ({cfg.max_requests_per_month})"
                 elif self._clock() - started > cfg.max_seconds_per_run:
                     stop_reason = "per-run time budget exhausted"
+            if (
+                stop_reason is None
+                and cfg.pacing
+                and self.store.posts_today(now) >= allowed_so_far(cfg.max_posts_per_day, now)
+            ):
+                # not a hard stop: later runs get more room; stale odds are never recovered
+                self.counts["skipped_pacing"] += 1
+                log.info("X post NOT published (pacing): %s", text.replace("\n", " | "))
+                continue
             if stop_reason:
                 self.counts["skipped_limit"] += 1
                 log.warning("X post NOT published (%s): %s", stop_reason, text.replace("\n", " | "))

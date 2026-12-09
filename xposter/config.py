@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -40,6 +41,8 @@ class XConfig:
     max_posts_per_day: int = 25
     max_requests_per_month: int = 900
     post_valuebets: bool = False  # surebets only for now
+    pacing: bool = True  # X_PACING — spread the daily cap evenly over the UTC day
+    min_profit_pct: Decimal = Decimal("0")  # X_MIN_PROFIT — optional floor, percent points (0 = off)
     http_timeout_seconds: float = 10.0
     max_retries: int = 1  # retries on HTTP 429 with a short Retry-After only
     max_retry_after_seconds: int = 10
@@ -48,6 +51,13 @@ class XConfig:
     @property
     def has_credentials(self) -> bool:
         return bool(self.api_key and self.channel_id)
+
+
+def _dec(name: str, default: str) -> Decimal:
+    try:
+        return Decimal(os.getenv(name, "").strip() or default)
+    except InvalidOperation:
+        return Decimal(default)
 
 
 def load_x_config() -> XConfig:
@@ -61,6 +71,8 @@ def load_x_config() -> XConfig:
         max_posts_per_day=_int("X_MAX_POSTS_PER_DAY", 25),
         max_requests_per_month=_int("X_MAX_API_REQUESTS_PER_MONTH", 900),
         post_valuebets=_bool("X_POST_VALUEBETS", False),
+        pacing=_bool("X_PACING", True),
+        min_profit_pct=_dec("X_MIN_PROFIT", "0"),
         http_timeout_seconds=_float("X_HTTP_TIMEOUT_SECONDS", 10.0),
         max_seconds_per_run=_float("X_MAX_SECONDS_PER_RUN", 60.0),
     )

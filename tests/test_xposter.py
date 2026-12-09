@@ -15,7 +15,7 @@ from surebet.state import StateStore
 from xposter.buffer_client import BufferClient, Outcome
 from xposter.config import XConfig, load_x_config
 from xposter.formatting import X_POST_MAX, format_surebet, format_valuebet, x_weighted_length
-from xposter.publisher import XPublisher, publish_pending
+from xposter.publisher import XPublisher, allowed_so_far, publish_pending
 from xposter.store import dedupe_key
 
 NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
@@ -47,7 +47,7 @@ def vb() -> ValueBet:
 
 
 def cfg(**kw) -> XConfig:
-    base = dict(enabled=True, dry_run=False, api_key="secret-key", channel_id="chan1")
+    base = dict(enabled=True, dry_run=False, api_key="secret-key", channel_id="chan1", pacing=False)
     base.update(kw)
     return XConfig(**base)
 
@@ -369,3 +369,48 @@ def test_telegram_caption_unchanged():
                   ArbOutcome(bookmaker="22Bet", market_raw="Draw", odds=Decimal("3.73"))],
     )
     assert format_arbitrage_caption_line(a) == "Odense Q – AGF W\nBet7 1.84 / 22Bet 3.73 · +5.20%"
+
+
+# ---------------- pacing + profit ordering ----------------
+def test_allowed_so_far_spreads_cap_over_utc_day():
+    d = lambda h, m=0: datetime(2026, 10, 1, h, m, tzinfo=timezone.utc)
+    assert allowed_so_far(24, d(0, 1)) == 1
+    assert allowed_so_far(24, d(12)) == 12
+    assert allowed_so_far(24, d(23, 59)) == 24
+    assert allowed_so_far(25, d(23, 59)) == 25
+    assert allowed_so_far(0, d(12)) == 0
+
+
+def test_pacing_limits_posts_early_in_the_day_and_never_blocks_the_whole_day():
+    calls = []
+    p, state = publisher(ok_handler(calls), pacing=True, max_posts_per_day=24)
+    items = [arb(event=f"A{i} – B{i}", content_hash=f"h{i}") for i in range(6)]
+    p.publish(items)  # NOW = 12:00 UTC → 12 allowed
+    assert len(calls) == 6 and p.counts["skipped_pacing"] == 0
+    early = XPublisher(cfg(pacing=True, max_posts_per_day=24), {}, client=client_for(ok_handler(calls)),
+                       now=lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc))
+    n = len(calls)
+    early.publish(items)  # 01:00 → only 1 allowed so far
+    assert len(calls) - n == 1 and early.counts["skipped_pacing"] == 5
+
+
+def test_highest_profit_goes_first():
+    calls = []
+    early = XPublisher(cfg(pacing=True, max_posts_per_day=24), {}, client=client_for(ok_handler(calls)),
+                       now=lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc))
+    low = arb(event="Low – Bot", content_hash="l", profit="0.02")
+    high = arb(event="High – Top", content_hash="h", profit="0.12")
+    mid = arb(event="Mid – Mid", content_hash="m", profit="0.05")
+    early.publish([low, high, mid])
+    assert len(calls) == 1 and "High vs Top" in calls[0]["variables"]["input"]["text"]
+
+
+def test_min_profit_floor_optional():
+    calls = []
+    p, _ = publisher(ok_handler(calls), min_profit_pct=Decimal("5"))
+    p.publish([arb(profit="0.02", content_hash="a"), arb(event="C – D", profit="0.06", content_hash="b")])
+    assert len(calls) == 1 and p.counts["skipped_min_profit"] == 1
+    calls.clear()
+    p2, _ = publisher(ok_handler(calls))  # default: no floor
+    p2.publish([arb(profit="0.001")])
+    assert len(calls) == 1
