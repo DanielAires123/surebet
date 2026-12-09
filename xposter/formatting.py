@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
@@ -95,6 +96,18 @@ def _fit(variants: list[str], *, what: str) -> Optional[str]:
     return None
 
 
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _kickoff_line(dt: Optional[datetime], decorated: bool) -> Optional[str]:
+    """'🗓 9 Dec · 19:30 UTC' — the game's start as scraped (UTC), or None when unknown."""
+    if dt is None:
+        return None
+    u = dt.astimezone(timezone.utc)
+    text = f"{u.day} {_MONTHS[u.month - 1]} · {u:%H:%M} UTC"
+    return ("🗓 " if decorated else "") + text
+
+
 def _split_common_market(texts: list[str]) -> Optional[tuple[str, list[str]]]:
     """Hoist a market text shared by every leg: ("market", [per-leg remainder, ...]).
 
@@ -165,20 +178,23 @@ def format_surebet(arb: Arbitrage, currency: str = "€") -> Optional[str]:
     stake = _stake_line(arb, currency)
     pct = f" | {format_percent(profit)}" if profit is not None else ""
 
-    # (decorated, blank_lines, with_stake, disclaimer)
+    # (decorated, blank_lines, with_stake, with_date, disclaimer) — the kick-off date is the
+    # last thing dropped before the bare-bones variant
     plans = [
-        (True, True, True, "⏱ Odds move fast. 18+"),
-        (True, False, True, "⏱ Odds move fast. 18+"),
-        (True, False, True, "Odds move fast. 18+"),
-        (True, False, False, "Odds move fast. 18+"),
-        (True, False, False, "18+"),
-        (False, False, False, "18+"),
+        (True, True, True, True, "⏱ Odds move fast. 18+"),
+        (True, False, True, True, "⏱ Odds move fast. 18+"),
+        (True, False, True, True, "Odds move fast. 18+"),
+        (True, False, False, True, "Odds move fast. 18+"),
+        (True, False, False, True, "18+"),
+        (False, False, False, True, "18+"),
+        (False, False, False, False, "18+"),
     ]
     variants = []
-    for decorated, blanks, with_stake, disc in plans:
+    for decorated, blanks, with_stake, with_date, disc in plans:
         head = ("🚨 " if decorated else "") + "SUREBET" + pct
         ev = (f"{emoji} " if decorated else "") + event + sport_suffix
-        blocks = [[head, ev], [*legs, *([market_line] if market_line else [])]]
+        when = _kickoff_line(arb.event_datetime, decorated) if with_date else None
+        blocks = [[head, ev, *([when] if when else [])], [*legs, *([market_line] if market_line else [])]]
         if with_stake and stake:
             blocks.append([("💶 " if decorated else "") + stake, disc])
         else:
@@ -211,6 +227,11 @@ def format_valuebet(vb: ValueBet) -> Optional[str]:
     """
     event = _event(vb.event)
     market = _clean(vb.market_raw)
+    # player props: the site's "event" is the player; the real match is scraped separately
+    matchup = _event((vb.raw or {}).get("matchup"))
+    if matchup and matchup.casefold() != event.casefold():
+        market = f"{event}: {market}"
+        event = matchup
     if vb.odds is None or not market or not event:
         log.warning("X post skipped — valuebet with missing data (%s)", vb.event)
         return None
@@ -222,22 +243,24 @@ def format_valuebet(vb: ValueBet) -> Optional[str]:
     leg = f"{book} @ {_odds(vb.odds)} → {market}"
     fair_line = f"Fair odds ~{fair:.2f}" if fair is not None else None
 
-    # (decorated, blank_lines, with_fair_odds, disclaimer)
+    # (decorated, blank_lines, with_fair_odds, with_date, disclaimer)
     plans = [
-        (True, True, True, "⚠️ Not risk-free. Odds move fast. 18+"),
-        (True, False, True, "⚠️ Not risk-free. Odds move fast. 18+"),
-        (True, False, True, "Not risk-free. 18+"),
-        (True, False, False, "Not risk-free. 18+"),
-        (False, False, False, "Not risk-free. 18+"),
+        (True, True, True, True, "⚠️ Not risk-free. Odds move fast. 18+"),
+        (True, False, True, True, "⚠️ Not risk-free. Odds move fast. 18+"),
+        (True, False, True, True, "Not risk-free. 18+"),
+        (True, False, False, True, "Not risk-free. 18+"),
+        (False, False, False, True, "Not risk-free. 18+"),
+        (False, False, False, False, "Not risk-free. 18+"),
     ]
     variants = []
-    for decorated, blanks, with_fair, disc in plans:
+    for decorated, blanks, with_fair, with_date, disc in plans:
         head = ("💎 " if decorated else "") + "VALUEBET" + pct
         ev_line = (f"{emoji} " if decorated else "") + event + sport_suffix
         body = [leg]
         if with_fair and fair_line:
             body.append(("📈 " if decorated else "") + fair_line)
-        blocks = [[head, ev_line], body, [disc]]
+        when = _kickoff_line(vb.event_datetime, decorated) if with_date else None
+        blocks = [[head, ev_line, *([when] if when else [])], body, [disc]]
         if blanks:
             text = "\n\n".join("\n".join(b) for b in blocks)
         else:

@@ -67,6 +67,9 @@ def extract_valuebets(page: Page, filt: FilterConfig, settings: Settings) -> tup
             sport = _text(el.locator(S.LEG_SPORT))
             event = _text(el.locator(S.LEG_EVENT))
             tournament = _text(el.locator(S.LEG_TOURNAMENT))
+            # player props: "event" is the player, the real match is the bold matchup
+            bold = el.locator(f"{S.LEG_TOURNAMENT} .fw-bold")
+            matchup = normalize_event(_text(bold) or "") if bold.count() > 0 else None
             market_el = el.locator(S.LEG_MARKET)
             market_raw = None
             if market_el.count() > 0:
@@ -111,6 +114,7 @@ def extract_valuebets(page: Page, filt: FilterConfig, settings: Settings) -> tup
                     "data_start_at": start_at,
                     "signature": el.get_attribute("data-signature"),
                     "event_class_id": event_cls_id,
+                    "matchup": matchup or None,
                 },
             )
 

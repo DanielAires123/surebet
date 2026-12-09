@@ -626,3 +626,54 @@ def test_recaps_disabled_flag():
     c = cfg(recaps=False)
     assert publish_recaps(state, c, client=client_for(ok_handler(calls)),
                           now=datetime(2026, 12, 9, 22, 8, tzinfo=timezone.utc)) == [] and calls == []
+
+
+# ---------------- kick-off date + player props ----------------
+KICKOFF = datetime(2026, 12, 9, 19, 30, tzinfo=timezone.utc)
+
+
+def test_surebet_shows_kickoff_date_and_time_utc():
+    a = with_stakes(arb())
+    a.event_datetime = KICKOFF
+    text = format_surebet(a)
+    assert "🗓 9 Dec · 19:30 UTC" in text
+    assert text.splitlines()[:3] == ["🚨 SUREBET | 5.53%", "⚽ Real Betis vs Como", "🗓 9 Dec · 19:30 UTC"]
+
+
+def test_no_kickoff_line_when_unknown():
+    assert "UTC" not in format_surebet(with_stakes(arb()))
+
+
+def test_valuebet_player_prop_shows_teams_and_player():
+    v = vb()
+    v.sport = "Basquetebol"
+    v.event = "Nick Perkins"
+    v.market_raw = "Total over 1.5 including overtime - three-point field goals"
+    v.bookmaker = "BetClic (PT)"
+    v.odds = Decimal("1.94")
+    v.fair_probability = Decimal("0.5405")
+    v.site_overvalue = Decimal("0.0503")
+    v.event_datetime = KICKOFF
+    v.raw = {"matchup": "Milwaukee Bucks – Chicago Bulls"}
+    text = format_valuebet(v)
+    assert text == (
+        "💎 VALUEBET | +5.03% EV\n🏀 Milwaukee Bucks vs Chicago Bulls\n🗓 9 Dec · 19:30 UTC\n\n"
+        "BetClic (PT) @ 1.94 → Nick Perkins: Total over 1.5 including overtime - three-point field goals\n"
+        "📈 Fair odds ~1.85\n\n⚠️ Not risk-free. Odds move fast. 18+"
+    )
+    assert x_weighted_length(text) <= X_POST_MAX
+
+
+def test_valuebet_regular_match_unchanged_when_matchup_equals_event():
+    v = vb()
+    v.raw = {"matchup": "Team A – Team B"}
+    assert "→ Over 2.5 Goals" in format_valuebet(v) and "Team A vs Team B" in format_valuebet(v)
+
+
+def test_date_dropped_last_when_text_is_tight():
+    a = with_stakes(arb(odds=("1.84", "3.73", "3.11"), event="Borussia Mönchengladbach – Wolverhampton Wanderers"))
+    for o in a.outcomes:
+        o.market_raw = "1st half Team 1 total over 2.5 corners"
+    a.event_datetime = KICKOFF
+    text = format_surebet(a)
+    assert text is not None and x_weighted_length(text) <= X_POST_MAX and "9 Dec" in text and "staked" not in text
