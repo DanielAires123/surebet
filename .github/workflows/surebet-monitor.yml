@@ -105,6 +105,9 @@ jobs:
           X_MAX_VALUEBETS_PER_DAY: ${{ vars.X_MAX_VALUEBETS_PER_DAY }}
           X_VALUEBET_FILTERS: ${{ vars.X_VALUEBET_FILTERS }}
           X_RECAPS: ${{ vars.X_RECAPS }}
+          # Card images are uploaded straight to Buffer (no hosting). Needs an API key with assets:write.
+          X_IMAGES: ${{ vars.X_IMAGES }}
+          BUFFER_ORGANIZATION_ID: ${{ vars.BUFFER_ORGANIZATION_ID }}
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi

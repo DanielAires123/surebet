@@ -89,6 +89,18 @@ class XStore:
             return int(self.data["posts"].get(_day(now), 0))
         return int(self.data["posts_by_kind"].get(_day(now), {}).get(kind, 0))
 
+    def posts_in_hour(self, now: datetime, kind: str) -> int:
+        """Posts of `kind` published in the current UTC hour (from the history kept for recaps)."""
+        hour = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
+        n = 0
+        for r in self.data["history"]:
+            try:
+                if r.get("kind") == kind and datetime.fromisoformat(r["at"]).astimezone(timezone.utc).strftime("%Y-%m-%dT%H") == hour:
+                    n += 1
+            except (KeyError, ValueError, TypeError):
+                continue
+        return n
+
     def requests_last_30_days(self, now: datetime) -> int:
         cutoff = _day(now - timedelta(days=29))
         return sum(int(v) for d, v in self.data["requests"].items() if d >= cutoff)
@@ -105,6 +117,17 @@ class XStore:
 
     def suspend_until(self, until: datetime) -> None:
         self.data["suspended_until"] = until.isoformat()
+
+    def images_suspended(self, now: datetime) -> bool:
+        """Image uploads paused (missing scope / upload rate limit) — posts go out text-only."""
+        raw = self.data.get("images_suspended_until")
+        try:
+            return bool(raw) and datetime.fromisoformat(raw) > now
+        except ValueError:
+            return False
+
+    def suspend_images(self, until: datetime) -> None:
+        self.data["images_suspended_until"] = until.isoformat()
 
     # --- housekeeping -----------------------------------------------------------------
     def prune(self, now: datetime) -> None:

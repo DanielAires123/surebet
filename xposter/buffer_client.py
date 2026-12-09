@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import time
@@ -23,6 +24,10 @@ mutation CreatePost($input: CreatePostInput!) {
 """.strip()
 
 
+ORGANIZATIONS = "query { account { organizations { id } } }"
+UPLOAD_URL = "https://uploads.buffer.com/uploads"
+
+
 class Outcome(str, Enum):
     OK = "ok"
     RATE_LIMITED = "rate_limited"  # 429 — nothing was created
@@ -40,6 +45,15 @@ class BufferResult:
     requests_made: int = 0  # HTTP requests actually sent (for the persistent counter)
 
 
+@dataclass
+class UploadResult:
+    ok: bool
+    asset_id: Optional[str] = None
+    message: str = ""
+    status: int = 0
+    retry_after: Optional[int] = None
+
+
 def _retry_after(resp: httpx.Response) -> Optional[int]:
     raw = resp.headers.get("retry-after")
     if raw and raw.strip().isdigit():
@@ -55,6 +69,7 @@ class BufferClient:
         channel_id: str,
         *,
         api_url: str = "https://api.buffer.com",
+        upload_url: str = UPLOAD_URL,
         timeout: float = 10.0,
         max_retries: int = 1,
         max_retry_after: int = 10,
@@ -64,6 +79,7 @@ class BufferClient:
         self.api_key = api_key
         self.channel_id = channel_id
         self.api_url = api_url
+        self.upload_url = upload_url
         self.timeout = timeout
         self.max_retries = max_retries
         self.max_retry_after = max_retry_after
@@ -73,19 +89,65 @@ class BufferClient:
     def __repr__(self) -> str:  # never leak the key
         return f"BufferClient(channel_id={self.channel_id!r}, api_url={self.api_url!r})"
 
-    def create_post_now(self, text: str) -> BufferResult:
-        """Publish `text` immediately (mode=shareNow). Text only: no assets, no links."""
-        payload = {
-            "query": CREATE_POST,
-            "variables": {
-                "input": {
-                    "text": text,
-                    "channelId": self.channel_id,
-                    "schedulingType": "automatic",
-                    "mode": "shareNow",
-                }
-            },
+    def get_organization_id(self) -> tuple[Optional[str], int]:
+        """(first organization id | None, HTTP requests made). Callers cache the id."""
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        try:
+            with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                resp = client.post(self.api_url, json={"query": ORGANIZATIONS}, headers=headers)
+            orgs = ((resp.json().get("data") or {}).get("account") or {}).get("organizations") or []
+            return (str(orgs[0]["id"]) if orgs else None), 1
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            return None, 1
+
+    def upload_image(self, png: bytes, filename: str, organization_id: str) -> UploadResult:
+        """Upload image bytes to Buffer (tus, single request) and return the asset id.
+
+        Buffer stores the file itself — nothing is hosted by us. Uploads have their own limits
+        (30/min, 300/h) and do not count against the API request limits. No retries: a failure
+        only means this post goes out without an image.
+        """
+        b64 = lambda v: base64.b64encode(v.encode()).decode()
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Tus-Resumable": "1.0.0",
+            "Content-Type": "application/offset+octet-stream",
+            "Upload-Length": str(len(png)),
+            "Upload-Metadata": f"filename {b64(filename)},organizationId {b64(organization_id)}",
         }
+        try:
+            with httpx.Client(timeout=max(self.timeout, 20.0), transport=self._transport) as client:
+                resp = client.post(self.upload_url, content=png, headers=headers)
+        except httpx.HTTPError as e:
+            return UploadResult(False, message=f"network error: {type(e).__name__}")
+        if resp.status_code == 429:
+            return UploadResult(False, message="HTTP 429", status=429, retry_after=_retry_after(resp))
+        if resp.status_code in (401, 403):
+            return UploadResult(False, message=f"HTTP {resp.status_code} (API key needs the assets:write scope)", status=resp.status_code)
+        if resp.status_code not in (200, 201):
+            return UploadResult(False, message=f"HTTP {resp.status_code}", status=resp.status_code)
+        try:
+            body = resp.json()
+        except ValueError:
+            return UploadResult(False, message="invalid JSON from upload service", status=resp.status_code)
+        if body.get("id") and body.get("status", "ready") == "ready":
+            return UploadResult(True, asset_id=str(body["id"]), status=resp.status_code)
+        return UploadResult(False, message=f"asset not ready ({body.get('status')})", status=resp.status_code)
+
+    def create_post_now(self, text: str, *, asset_id: Optional[str] = None, alt_text: Optional[str] = None) -> BufferResult:
+        """Publish `text` immediately (mode=shareNow), optionally with one uploaded image (by asset id)."""
+        post_input: dict[str, Any] = {
+            "text": text,
+            "channelId": self.channel_id,
+            "schedulingType": "automatic",
+            "mode": "shareNow",
+        }
+        if asset_id:
+            image: dict[str, Any] = {"id": asset_id}
+            if alt_text:
+                image["metadata"] = {"altText": alt_text[:1000]}
+            post_input["assets"] = [{"image": image}]
+        payload = {"query": CREATE_POST, "variables": {"input": post_input}}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         made = 0
         attempt = 0

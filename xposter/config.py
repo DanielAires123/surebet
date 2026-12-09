@@ -37,6 +37,8 @@ class XConfig:
     api_key: str = ""  # BUFFER_API_KEY (GitHub Secret)
     channel_id: str = ""  # BUFFER_CHANNEL_ID (GitHub Secret)
     api_url: str = "https://api.buffer.com"
+    images: bool = False  # X_IMAGES — attach a rendered card (uploaded to Buffer); env default is on
+    organization_id: str = ""  # BUFFER_ORGANIZATION_ID — optional, looked up (and cached) when empty
     # Buffer Free: 1,000 requests / 30 days with one channel. Keep a safety margin.
     max_posts_per_day: int = 30  # total, all kinds
     max_surebets_per_day: int = 20
@@ -46,7 +48,7 @@ class XConfig:
     recaps: bool = True  # X_RECAPS — daily/weekly/monthly summaries
     recap_hour_utc: int = 22  # X_RECAP_HOUR_UTC
     recap_reserved_requests: int = 60  # extra monthly requests kept for recaps (~35 needed)
-    pacing: bool = True  # X_PACING — spread the daily cap evenly over the UTC day
+    pacing: bool = True  # X_PACING — per-hour quota: remaining daily budget / hours left (no catch-up bursts)
     min_profit_pct: Decimal = Decimal("0")  # X_MIN_PROFIT — optional floor, percent points (0 = off)
     http_timeout_seconds: float = 10.0
     max_retries: int = 1  # retries on HTTP 429 with a short Retry-After only
@@ -73,6 +75,8 @@ def load_x_config() -> XConfig:
         channel_id=os.getenv("BUFFER_CHANNEL_ID", "").strip(),
         api_url=os.getenv("BUFFER_API_URL", "https://api.buffer.com").strip().rstrip("/")
         or "https://api.buffer.com",
+        images=_bool("X_IMAGES", True),
+        organization_id=os.getenv("BUFFER_ORGANIZATION_ID", "").strip(),
         max_posts_per_day=_int("X_MAX_POSTS_PER_DAY", 30),
         max_surebets_per_day=_int("X_MAX_SUREBETS_PER_DAY", 20),
         max_valuebets_per_day=_int("X_MAX_VALUEBETS_PER_DAY", 10),

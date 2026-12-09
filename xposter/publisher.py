@@ -13,7 +13,8 @@ from typing import Callable, Optional, Sequence
 from surebet.models import Arbitrage, ValueBet
 from xposter.buffer_client import BufferClient, Outcome
 from xposter.config import XConfig, load_x_config
-from xposter.formatting import format_surebet, format_valuebet
+from xposter.formatting import caption_surebet, caption_valuebet, format_surebet, format_valuebet
+from xposter.images import upload_card
 from xposter.recap import publish_recaps
 from xposter.store import XStore, dedupe_key
 
@@ -30,11 +31,18 @@ def _profit(it: Arbitrage | ValueBet) -> Decimal:
     return v if v is not None else Decimal("-999")
 
 
-def allowed_so_far(cap: int, now: datetime) -> int:
-    """Posts allowed by `now` when `cap` is spread evenly over the UTC day."""
-    n = now.astimezone(timezone.utc)
-    frac = (n.hour * 3600 + n.minute * 60 + n.second) / 86400
-    return min(cap, max(1, math.ceil(cap * frac))) if cap > 0 else 0
+def hourly_quota(cap: int, posted_today: int, posted_this_hour: int, now: datetime) -> int:
+    """Posts of one kind allowed in the current UTC hour.
+
+    The budget left at the start of the hour is spread evenly over the hours left in the day, so
+    the cap lasts until midnight. A late start (or a quiet morning) never triggers a burst that
+    "catches up" the missed hours: the unused budget is simply shared by the remaining hours.
+    """
+    if cap <= 0:
+        return 0
+    hours_left = 24 - now.astimezone(timezone.utc).hour
+    before_hour = max(posted_today - posted_this_hour, 0)
+    return max(1, math.ceil(max(cap - before_hour, 0) / hours_left))
 
 
 class XPublisher:
@@ -78,6 +86,29 @@ class XPublisher:
             self.store.add_history(now, kind, pct, eur, books)
         except Exception:  # noqa: BLE001 — recap bookkeeping must never affect posting
             log.exception("could not record X post for recaps")
+
+    def _send(self, it: Arbitrage | ValueBet, kind: str, key: str, text: str, now: datetime):
+        """One post: card image + short caption when possible, otherwise the full text."""
+        client = self._client()
+        asset_id, caption = None, None
+        if self.cfg.images:
+            from xposter.cards import surebet_card, valuebet_card
+
+            caption = caption_surebet(it) if isinstance(it, Arbitrage) else caption_valuebet(it)
+            if caption:
+                html = surebet_card(it) if isinstance(it, Arbitrage) else valuebet_card(it)
+                asset_id = upload_card(client, self.cfg, self.store, html, f"{kind}-{key.split(':')[-1][:12]}", now)
+        if not asset_id:
+            res = client.create_post_now(text)
+            self.store.add_requests(res.requests_made, now)
+            return res
+        res = client.create_post_now(caption, asset_id=asset_id, alt_text=text)
+        self.store.add_requests(res.requests_made, now)
+        if res.outcome == Outcome.REJECTED:  # nothing was created → same bet, text only
+            log.warning("Buffer rejected the card post (%s) — retrying text only", res.message)
+            res = client.create_post_now(text)
+            self.store.add_requests(res.requests_made, now)
+        return res
 
     def _eligible(self, items: Sequence[Arbitrage | ValueBet]) -> list[Arbitrage | ValueBet]:
         out = []
@@ -137,7 +168,7 @@ class XPublisher:
 
             if dry:
                 self.counts["dry_run"] += 1
-                log.info("[X dry-run] would post (%s chars):\n%s", len(text), text)
+                log.info("[X dry-run] would post (%s chars%s):\n%s", len(text), ", card image attached" if cfg.images else "", text)
                 continue
 
             now = self._now()
@@ -158,9 +189,10 @@ class XPublisher:
             if (
                 stop_reason is None
                 and cfg.pacing
-                and self.store.posts_today(now, kind) >= allowed_so_far(kind_cap, now)
+                and self.store.posts_in_hour(now, kind)
+                >= hourly_quota(kind_cap, self.store.posts_today(now, kind), self.store.posts_in_hour(now, kind), now)
             ):
-                # not a hard stop: later runs get more room; stale odds are never recovered
+                # not a hard stop: the next hour gets a fresh share; stale odds are never recovered
                 self.counts["skipped_pacing"] += 1
                 log.info("X post NOT published (pacing): %s", text.replace("\n", " | "))
                 continue
@@ -170,8 +202,7 @@ class XPublisher:
                 continue
 
             self.store.reserve(key, now)
-            res = self._client().create_post_now(text)
-            self.store.add_requests(res.requests_made, now)
+            res = self._send(it, kind, key, text, now)
             if res.outcome == Outcome.OK:
                 self.store.confirm(key, res.post_id or "", now, kind)
                 self._record(it, kind, now)

@@ -17,6 +17,7 @@ from typing import Optional
 from xposter.buffer_client import BufferClient, Outcome
 from xposter.config import XConfig
 from xposter.formatting import X_POST_MAX, x_weighted_length
+from xposter.images import upload_card
 from xposter.store import XStore
 
 log = logging.getLogger(__name__)
@@ -63,15 +64,18 @@ def _n(word: str, n: int) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
+def _period(kind: str, today: date) -> tuple[date, str]:
+    if kind == "daily":
+        return today, f"DAILY RECAP | {_dm(today)}"
+    if kind == "weekly":
+        start = today - timedelta(days=6)
+        return start, f"WEEKLY RECAP | {_dm(start)}–{_dm(today)}"
+    return today.replace(day=1), f"MONTHLY RECAP | {MONTHS[today.month - 1]} {today.year}"
+
+
 def build_recap(kind: str, today: date, records: list[dict]) -> Optional[str]:
     """Recap text, or None when nothing was posted in the period."""
-    if kind == "daily":
-        start, label = today, f"DAILY RECAP | {_dm(today)}"
-    elif kind == "weekly":
-        start = today - timedelta(days=6)
-        label = f"WEEKLY RECAP | {_dm(start)}–{_dm(today)}"
-    else:
-        start, label = today.replace(day=1), f"MONTHLY RECAP | {MONTHS[today.month - 1]} {today.year}"
+    start, label = _period(kind, today)
     s = summarize(records, start, today)
     if s["sb_n"] + s["vb_n"] == 0:
         return None
@@ -116,6 +120,19 @@ def build_recap(kind: str, today: date, records: list[dict]) -> Optional[str]:
     return None
 
 
+def build_recap_caption(kind: str, today: date, records: list[dict]) -> Optional[str]:
+    """Short caption for the recap card (the card itself carries the numbers)."""
+    start, label = _period(kind, today)
+    s = summarize(records, start, today)
+    if s["sb_n"] + s["vb_n"] == 0:
+        return None
+    lines = ["📊 " + label]
+    if s["sb_eur"] is not None and s["sb_eur"] > 0:
+        lines.append(f"💶 €100 on every surebet → ~€{s['sb_eur']:.0f} theoretical profit")
+    text = "\n".join(lines) + "\n\nTheoretical figures. 18+"
+    return text if x_weighted_length(text) <= X_POST_MAX else "📊 " + label + "\n\n18+"
+
+
 def due_recaps(now: datetime) -> list[tuple[str, str]]:
     """[(kind, dedupe key)] for the recaps that belong to `now` (UTC)."""
     today = now.date()
@@ -125,6 +142,29 @@ def due_recaps(now: datetime) -> list[tuple[str, str]]:
     if (today + timedelta(days=1)).day == 1:
         out.append(("monthly", f"monthly:{today.isoformat()}"))
     return out
+
+
+def _send_recap(client, cfg, store, kind, now, text, records):
+    """Recap card + short caption when possible; the full text otherwise (and as fallback)."""
+    asset_id, caption = None, None
+    if cfg.images:
+        from xposter.cards import recap_card
+
+        caption = build_recap_caption(kind, now.date(), records)
+        html = recap_card(kind, now.date(), records) if caption else None
+        if html:
+            asset_id = upload_card(client, cfg, store, html, f"recap-{kind}-{now.date().isoformat()}", now)
+    if not asset_id:
+        res = client.create_post_now(text)
+        store.add_requests(res.requests_made, now)
+        return res
+    res = client.create_post_now(caption, asset_id=asset_id, alt_text=text)
+    store.add_requests(res.requests_made, now)
+    if res.outcome == Outcome.REJECTED:
+        log.warning("Buffer rejected the recap card (%s) — retrying text only", res.message)
+        res = client.create_post_now(text)
+        store.add_requests(res.requests_made, now)
+    return res
 
 
 def publish_recaps(
@@ -173,8 +213,7 @@ def publish_recaps(
             max_retries=cfg.max_retries,
             max_retry_after=cfg.max_retry_after_seconds,
         )
-        res = client.create_post_now(text)
-        store.add_requests(res.requests_made, now)
+        res = _send_recap(client, cfg, store, kind, now, text, store.data.get("history", []))
         if res.outcome == Outcome.OK:
             recaps[key] = now.isoformat()
             done.append(kind)

@@ -177,6 +177,7 @@ def format_surebet(arb: Arbitrage, currency: str = "€") -> Optional[str]:
     ]
     stake = _stake_line(arb, currency)
     pct = f" | {format_percent(profit)}" if profit is not None else ""
+    player = _clean((arb.raw or {}).get("player"))  # player props: the market alone does not name them
 
     # (decorated, blank_lines, with_stake, with_date, disclaimer) — the kick-off date is the
     # last thing dropped before the bare-bones variant
@@ -194,7 +195,8 @@ def format_surebet(arb: Arbitrage, currency: str = "€") -> Optional[str]:
         head = ("🚨 " if decorated else "") + "SUREBET" + pct
         ev = (f"{emoji} " if decorated else "") + event + sport_suffix
         when = _kickoff_line(arb.event_datetime, decorated) if with_date else None
-        blocks = [[head, ev, *([when] if when else [])], [*legs, *([market_line] if market_line else [])]]
+        who = [(("👤 " if decorated else "Player: ") + player)] if player else []
+        blocks = [[head, ev, *who, *([when] if when else [])], [*legs, *([market_line] if market_line else [])]]
         if with_stake and stake:
             blocks.append([("💶 " if decorated else "") + stake, disc])
         else:
@@ -267,3 +269,42 @@ def format_valuebet(vb: ValueBet) -> Optional[str]:
             text = "\n".join(line for b in blocks for line in b)
         variants.append(text)
     return _fit(variants, what=f"valuebet {event}")
+
+
+def caption_surebet(arb: Arbitrage) -> Optional[str]:
+    """Short caption used when a card image carries the details (legs, stakes, profit)."""
+    event = _event(arb.event)
+    if not event:
+        return None
+    profit = _profit(arb)
+    emoji, sport_suffix = _sport_prefix(arb.sport)
+    player = _clean((arb.raw or {}).get("player"))
+    when = _kickoff_line(arb.event_datetime, True)
+    lines = [
+        "🚨 SUREBET" + (f" | {format_percent(profit)}" if profit is not None else ""),
+        f"{emoji} {event}{sport_suffix}",
+        *([f"👤 {player}"] if player else []),
+        *([when] if when else []),
+    ]
+    return _fit(["\n".join(lines) + "\n\nOdds move fast. 18+", "\n".join(lines) + "\n\n18+"], what=f"caption {event}")
+
+
+def caption_valuebet(vb: ValueBet) -> Optional[str]:
+    event = _event(vb.event)
+    player = None
+    matchup = _event((vb.raw or {}).get("matchup"))
+    if matchup and matchup.casefold() != event.casefold():
+        player, event = event, matchup
+    if not event:
+        return None
+    ev = _ev(vb)
+    emoji, sport_suffix = _sport_prefix(vb.sport)
+    when = _kickoff_line(vb.event_datetime, True)
+    lines = [
+        "💎 VALUEBET" + (f" | {format_percent(ev, signed=True)} EV" if ev is not None else ""),
+        f"{emoji} {event}{sport_suffix}",
+        *([f"👤 {_clean(player)}"] if player else []),
+        *([when] if when else []),
+    ]
+    body = "\n".join(lines)
+    return _fit([body + "\n\nNot risk-free. 18+", body], what=f"caption {event}")

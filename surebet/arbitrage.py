@@ -64,6 +64,7 @@ def extract_arbitrages(page: Page, filt: FilterConfig, settings: Settings, *, to
             outcomes: list[ArbOutcome] = []
             events = []
             sports = []
+            players: list[str] = []
 
             for j in range(leg_n):
                 leg = legs.nth(j)
@@ -103,6 +104,9 @@ def extract_arbitrages(page: Page, filt: FilterConfig, settings: Settings, *, to
                 )
                 if matchup or event:
                     events.append(normalize_event(matchup or event or ""))
+                # player props: the leg's "event" is the player, the bold text is the real match
+                if matchup and event and normalize_event(event).casefold() != normalize_event(matchup).casefold():
+                    players.append(normalize_event(event))
                 if sport:
                     sports.append(sport)
 
@@ -133,6 +137,8 @@ def extract_arbitrages(page: Page, filt: FilterConfig, settings: Settings, *, to
                     "signature": el.get_attribute("data-signature"),
                     "formula": el.get_attribute("data-formula"),
                     "data_start_at": start_at,
+                    # first leg's spelling; books may spell the same player differently
+                    "player": players[0] if players else None,
                 },
             )
 

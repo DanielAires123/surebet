@@ -15,7 +15,7 @@ from surebet.state import StateStore
 from xposter.buffer_client import BufferClient, Outcome
 from xposter.config import XConfig, load_x_config
 from xposter.formatting import X_POST_MAX, format_surebet, format_valuebet, x_weighted_length
-from xposter.publisher import XPublisher, allowed_so_far, publish_pending
+from xposter.publisher import XPublisher, hourly_quota, publish_pending
 from xposter.store import dedupe_key
 
 NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
@@ -428,26 +428,42 @@ def test_telegram_caption_unchanged():
 
 
 # ---------------- pacing + profit ordering ----------------
-def test_allowed_so_far_spreads_cap_over_utc_day():
+def test_hourly_quota_spreads_the_remaining_budget_over_the_remaining_hours():
     d = lambda h, m=0: datetime(2026, 10, 1, h, m, tzinfo=timezone.utc)
-    assert allowed_so_far(24, d(0, 1)) == 1
-    assert allowed_so_far(24, d(12)) == 12
-    assert allowed_so_far(24, d(23, 59)) == 24
-    assert allowed_so_far(25, d(23, 59)) == 25
-    assert allowed_so_far(0, d(12)) == 0
+    assert hourly_quota(20, 0, 0, d(0, 1)) == 1  # 20 / 24h
+    assert hourly_quota(24, 0, 0, d(0)) == 1
+    assert hourly_quota(20, 0, 0, d(13)) == 2  # late start: 20 over the 11 hours left, no catch-up burst
+    assert hourly_quota(20, 6, 2, d(13)) == 2  # quota is fixed for the hour (4 before it → 16/11)
+    assert hourly_quota(20, 18, 0, d(23, 59)) == 2  # last hour gets what is left
+    assert hourly_quota(0, 0, 0, d(12)) == 0
 
 
-def test_pacing_limits_posts_early_in_the_day_and_never_blocks_the_whole_day():
+def test_pacing_limits_each_hour_and_never_blocks_the_whole_day():
     calls = []
-    p, state = publisher(ok_handler(calls), pacing=True, max_posts_per_day=24)
+    p, state = publisher(ok_handler(calls), pacing=True)
     items = [arb(event=f"A{i} – B{i}", content_hash=f"h{i}") for i in range(6)]
-    p.publish(items)  # NOW = 12:00 UTC → 12 allowed
-    assert len(calls) == 6 and p.counts["skipped_pacing"] == 0
-    early = XPublisher(cfg(pacing=True, max_posts_per_day=24), {}, client=client_for(ok_handler(calls)),
+    p.publish(items)  # NOW = 12:00 UTC, surebet cap 20 → ceil(20/12) = 2 this hour
+    assert len(calls) == 2 and p.counts["skipped_pacing"] == 4
+    early = XPublisher(cfg(pacing=True), {}, client=client_for(ok_handler(calls)),
                        now=lambda: datetime(2026, 10, 1, 1, 0, tzinfo=timezone.utc))
     n = len(calls)
-    early.publish(items)  # 01:00 → only 1 allowed so far
+    early.publish(items)  # 01:00 → ceil(20/23) = 1
     assert len(calls) - n == 1 and early.counts["skipped_pacing"] == 5
+
+
+def test_late_start_does_not_burst_and_next_hour_gets_a_fresh_share():
+    calls = []
+    clock = {"now": datetime(2026, 10, 1, 13, 5, tzinfo=timezone.utc)}
+    state: dict = {}
+    items = [arb(event=f"A{i} – B{i}", content_hash=f"h{i}") for i in range(12)]
+    p1 = XPublisher(cfg(pacing=True), state, client=client_for(ok_handler(calls)), now=lambda: clock["now"])
+    p1.publish(items)  # nothing posted since midnight, yet only 2 go out (not ~11)
+    assert len(calls) == 2
+    p1.publish(items)  # a later run in the same hour: still capped
+    assert len(calls) == 2
+    clock["now"] = datetime(2026, 10, 1, 14, 5, tzinfo=timezone.utc)
+    p1.publish(items)  # next hour: 18 left over 10 hours → 2 more
+    assert len(calls) == 4
 
 
 def test_highest_profit_goes_first():
@@ -677,3 +693,18 @@ def test_date_dropped_last_when_text_is_tight():
     a.event_datetime = KICKOFF
     text = format_surebet(a)
     assert text is not None and x_weighted_length(text) <= X_POST_MAX and "9 Dec" in text and "staked" not in text
+
+
+def test_surebet_player_prop_names_the_player():
+    a = with_stakes(arb(event="Zalgiris Kaunas – Baskonia", odds=("2.55", "1.94"), profit="0.1018"))
+    a.raw = {"player": "DJ Stewart Jr"}
+    a.event_datetime = KICKOFF
+    text = format_surebet(a)
+    assert text.splitlines()[:4] == [
+        "🚨 SUREBET | 10.18%", "⚽ Zalgiris Kaunas vs Baskonia", "👤 DJ Stewart Jr", "🗓 9 Dec · 19:30 UTC",
+    ]
+    assert x_weighted_length(text) <= X_POST_MAX
+
+
+def test_surebet_regular_match_has_no_player_line():
+    assert "👤" not in format_surebet(with_stakes(arb())) and "Player:" not in format_surebet(with_stakes(arb()))

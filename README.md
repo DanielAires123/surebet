@@ -167,6 +167,8 @@ Posting is paced: the daily cap is spread evenly over the UTC day (`X_PACING=tru
 
 Recaps (`X_RECAPS`, default on): the first monitor run at or after 22:00 UTC posts a daily recap of what was published (Sundays also weekly, last day of the month also monthly). Figures are theoretical and say so; they use ~35 extra requests/month from a reserved headroom.
 
+Card images (`X_IMAGES`, default on): each post is a short caption plus a rendered card (`xposter/cards/`) with the legs, stakes and profit; the full text goes in the image alt text. The PNG is uploaded **directly to Buffer** (`uploads.buffer.com`, nothing hosted by us). Uploads don't count against the 1,000-requests limit (own limits: 30/min, 300/h). Needs a Buffer API key created with the `assets:write` scope; optionally set `BUFFER_ORGANIZATION_ID` (otherwise looked up once and cached). Any failure (scope, rate limit, render, Buffer rejection) falls back to the plain text post. Preview cards: `python docs/x-cards/make_examples.py`.
+
 Go live: set `X_POSTING_ENABLED=true`, check the `[X dry-run]` log lines, then set `X_DRY_RUN=false`.
 Stop X only: set `X_POSTING_ENABLED=false` (Telegram is unaffected).
 Dedupe and counters are stored in `state.json` (`bot-state` branch) under `x_publisher`.
